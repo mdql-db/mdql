@@ -3,7 +3,7 @@
 Drop-in replacement backed by Rust via PyO3.
 """
 
-from mdql.api import Database, Table
+from mdql.api import Database, Table, validate
 from mdql.schema import Schema
 
-__all__ = ["Database", "Table", "Schema"]
+__all__ = ["Database", "Table", "Schema", "validate"]

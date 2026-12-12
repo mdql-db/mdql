@@ -35,6 +35,13 @@ pub struct DatabaseConfig {
     pub sync: Option<SyncConfig>,
 }
 
+/// A table folder inside a database: a directory with an `_mdql.md` that is
+/// not itself a database. Nested databases are skipped, so a database can sit
+/// inside another one's folder without being read as a table.
+pub fn is_table_dir(path: &Path) -> bool {
+    path.is_dir() && path.join(MDQL_FILENAME).exists() && !is_database_dir(path)
+}
+
 pub fn is_database_dir(folder: &Path) -> bool {
     let mdql_file = folder.join(MDQL_FILENAME);
     if !mdql_file.exists() {

@@ -628,6 +628,14 @@ impl PyTable {
         Ok(py_errors.into_pyobject(py)?.into_any().unbind())
     }
 
+    fn validate_file(&self, filename: &str) -> PyResult<Vec<String>> {
+        let errors = self
+            .inner
+            .validate_file(filename)
+            .map_err(mdql_to_py_err)?;
+        Ok(errors.iter().map(|e| e.to_string()).collect())
+    }
+
     #[pyo3(signature = (fields, *, body=None, filename=None, replace=false))]
     fn insert(
         &self,
@@ -822,6 +830,21 @@ impl PyDatabase {
             py_rows.into_pyobject(py)?.into_any().unbind(),
             py_cols.into_pyobject(py)?.into_any().unbind(),
         ))
+    }
+
+    /// Validate every table plus foreign keys. Error strings are `table/file.md: message`.
+    fn validate(&self) -> PyResult<Vec<String>> {
+        let errors = self.inner.validate().map_err(mdql_to_py_err)?;
+        Ok(errors.iter().map(|e| e.to_string()).collect())
+    }
+
+    /// Validate one file in a table, including foreign keys it references.
+    fn validate_file(&self, table_name: &str, filename: &str) -> PyResult<Vec<String>> {
+        let errors = self
+            .inner
+            .validate_file(table_name, filename)
+            .map_err(mdql_to_py_err)?;
+        Ok(errors.iter().map(|e| e.to_string()).collect())
     }
 
     fn rename(&self, table_name: &str, old_filename: &str, new_filename: &str) -> PyResult<String> {
@@ -1306,6 +1329,11 @@ fn atomic_write(path: &str, content: &str) -> PyResult<()> {
 
 /// Recover journal if one exists. Returns true if recovery was performed.
 #[pyfunction]
+fn is_database_dir(folder: &str) -> bool {
+    mdql_core::database::is_database_dir(std::path::Path::new(folder))
+}
+
+#[pyfunction]
 fn recover_journal(folder: &str) -> PyResult<bool> {
     mdql_core::txn::recover_journal(std::path::Path::new(folder))
         .map_err(mdql_to_py_err)
@@ -1436,6 +1464,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stamp_file, m)?)?;
     m.add_function(wrap_pyfunction!(atomic_write, m)?)?;
     m.add_function(wrap_pyfunction!(recover_journal, m)?)?;
+    m.add_function(wrap_pyfunction!(is_database_dir, m)?)?;
     m.add_function(wrap_pyfunction!(rename_frontmatter_key_in_file, m)?)?;
     m.add_function(wrap_pyfunction!(drop_frontmatter_key_in_file, m)?)?;
     m.add_function(wrap_pyfunction!(rename_section_in_file, m)?)?;

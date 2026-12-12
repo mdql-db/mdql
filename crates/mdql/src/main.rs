@@ -22,9 +22,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Validate all markdown files in a table folder
+    /// Validate a table folder, a database folder, or a single .md file
     Validate {
-        /// Path to table or database folder (falls back to MDQL_DATABASE_PATH)
+        /// Table folder, database folder, or one .md file (falls back to MDQL_DATABASE_PATH)
         folder: Option<PathBuf>,
         /// Exit non-zero on any error (default behavior, flag accepted for clarity)
         #[arg(long)]
@@ -277,24 +277,21 @@ fn main() {
     }
 }
 
-fn cmd_validate(folder: &std::path::Path, quiet: bool) -> Result<(), MdqlError> {
-    if is_database_dir(folder) {
-        // Database-level validation: schema + foreign keys
-        let (_db_config, tables, errors) = mdql_core::loader::load_database(folder)?;
+fn cmd_validate(target: &std::path::Path, quiet: bool) -> Result<(), MdqlError> {
+    if target.is_file() {
+        return cmd_validate_file(target, quiet);
+    }
 
-        let schema_errors: Vec<_> = errors.iter().filter(|e| e.error_type != ValidationErrorKind::FkViolation && e.error_type != ValidationErrorKind::FkMissingTable).collect();
-        let fk_errors: Vec<_> = errors.iter().filter(|e| e.error_type == ValidationErrorKind::FkViolation || e.error_type == ValidationErrorKind::FkMissingTable).collect();
+    if is_database_dir(target) {
+        // Database-level validation: schema + foreign keys
+        let report = mdql_core::api::Database::new(target)?.validate_report()?;
 
         if !quiet {
-            // Report per-table summary
-            let mut table_names: Vec<_> = tables.keys().collect();
-            table_names.sort();
-            for name in &table_names {
-                let row_count = tables[*name].1.len();
-                println!("{}: {} files", name, row_count);
+            for t in &report.tables {
+                println!("{}", table_summary(t));
             }
 
-            // Report schema errors
+            let schema_errors: Vec<_> = report.tables.iter().flat_map(|t| t.errors.iter()).collect();
             if !schema_errors.is_empty() {
                 eprintln!("\nSchema errors:");
                 for err in &schema_errors {
@@ -302,49 +299,129 @@ fn cmd_validate(folder: &std::path::Path, quiet: bool) -> Result<(), MdqlError> 
                 }
             }
 
-            // Report FK violations
-            if !fk_errors.is_empty() {
+            if !report.fk_errors.is_empty() {
                 eprintln!("\nForeign key violations:");
-                for err in &fk_errors {
+                for err in &report.fk_errors {
                     eprintln!("  {}", err);
                 }
             }
 
-            if errors.is_empty() {
+            if report.is_valid() {
                 println!("\nAll valid");
             } else {
-                eprintln!("\n{} schema error(s), {} FK violation(s)", schema_errors.len(), fk_errors.len());
-            }
-        }
-
-        if !errors.is_empty() {
-            std::process::exit(1);
-        }
-    } else {
-        let (schema, rows, errors) = load_table(folder)?;
-
-        if !quiet {
-            if errors.is_empty() {
-                println!("All {} files valid in table '{}'", rows.len(), schema.table);
-            } else {
-                for err in &errors {
-                    eprintln!("{}", err);
-                }
-                let error_files: std::collections::HashSet<_> =
-                    errors.iter().map(|e| &e.file_path).collect();
                 eprintln!(
-                    "\n{} valid, {} invalid",
-                    rows.len(),
-                    error_files.len()
+                    "\n{} schema error(s), {} FK violation(s)",
+                    schema_errors.len(),
+                    report.fk_errors.len()
                 );
             }
         }
 
-        if !errors.is_empty() {
+        if !report.is_valid() {
+            std::process::exit(1);
+        }
+    } else {
+        let report = Table::new(target)?.validate_report()?;
+
+        if !quiet {
+            if report.errors.is_empty() {
+                println!("All {} files valid in table '{}'", report.files, report.table);
+            } else {
+                for err in &report.errors {
+                    eprintln!("{}", err);
+                }
+                eprintln!("\n{}", table_summary(&report));
+            }
+        }
+
+        if !report.errors.is_empty() {
             std::process::exit(1);
         }
     }
 
+    Ok(())
+}
+
+/// `decisions: 16 files` when clean, `decisions: 16 files, 15 valid, 1 invalid` otherwise.
+fn table_summary(t: &mdql_core::api::TableValidation) -> String {
+    if t.errors.is_empty() {
+        format!("{}: {} files", t.table, t.files)
+    } else {
+        format!(
+            "{}: {} files, {} valid, {} invalid",
+            t.table,
+            t.files,
+            t.valid,
+            t.invalid()
+        )
+    }
+}
+
+/// Validate one row file against its table schema, plus foreign keys when the
+/// table sits inside a database. `_mdql.md` validates the schema itself.
+fn cmd_validate_file(file: &std::path::Path, quiet: bool) -> Result<(), MdqlError> {
+    let fname = file
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !fname.ends_with(".md") {
+        return Err(MdqlError::General(format!(
+            "{} is not a .md file",
+            file.display()
+        )));
+    }
+
+    let abs = file.canonicalize()?;
+    let table_dir = abs
+        .parent()
+        .ok_or_else(|| MdqlError::General(format!("{} has no parent folder", file.display())))?;
+
+    if fname == MDQL_FILENAME {
+        if is_database_dir(table_dir) {
+            let db = mdql_core::api::Database::new(table_dir)?;
+            if !quiet {
+                println!("Database config valid: '{}'", db.name());
+            }
+        } else {
+            let schema = load_schema(table_dir)?;
+            if !quiet {
+                println!("Schema valid for table '{}'", schema.table);
+            }
+        }
+        return Ok(());
+    }
+
+    if !table_dir.join(MDQL_FILENAME).exists() {
+        return Err(MdqlError::General(format!(
+            "{} is not in an mdql table: no {} in {}",
+            file.display(),
+            MDQL_FILENAME,
+            table_dir.display()
+        )));
+    }
+
+    let errors = match table_dir.parent().filter(|p| is_database_dir(p)) {
+        Some(db_dir) => {
+            let table_name = load_schema(table_dir)?.table;
+            mdql_core::api::Database::new(db_dir)?.validate_file(&table_name, &fname)?
+        }
+        None => Table::new(table_dir)?.validate_file(&fname)?,
+    };
+
+    if !quiet {
+        if errors.is_empty() {
+            println!("{}: valid", file.display());
+        } else {
+            for err in &errors {
+                eprintln!("{}", err);
+            }
+            eprintln!("\n{}: {} error(s)", file.display(), errors.len());
+        }
+    }
+
+    if !errors.is_empty() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -544,7 +621,7 @@ fn cmd_schema(folder: &std::path::Path) -> Result<(), MdqlError> {
         let mut table_dirs: Vec<_> = std::fs::read_dir(folder)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join(MDQL_FILENAME).exists())
+            .filter(|p| mdql_core::database::is_table_dir(p))
             .collect();
         table_dirs.sort();
 
@@ -949,7 +1026,7 @@ fn collect_schema_info(db_path: &std::path::Path, is_db: bool) -> (Vec<String>, 
             let mut dirs: Vec<_> = entries
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
-                .filter(|p| p.is_dir() && p.join(MDQL_FILENAME).exists())
+                .filter(|p| mdql_core::database::is_table_dir(p))
                 .collect();
             dirs.sort();
             for td in dirs {
@@ -1119,7 +1196,7 @@ fn describe_all(db_path: &std::path::Path, is_db: bool) {
             .flatten()
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join(MDQL_FILENAME).exists())
+            .filter(|p| mdql_core::database::is_table_dir(p))
             .collect();
         table_dirs.sort();
         println!("Tables:");

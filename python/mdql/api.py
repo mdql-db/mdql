@@ -9,7 +9,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-from mdql._native import RustTable, RustDatabase, slugify as _rust_slugify
+from mdql._native import (
+    RustTable,
+    RustDatabase,
+    is_database_dir as _is_database_dir,
+    slugify as _rust_slugify,
+)
 from mdql.errors import MdqlError
 
 
@@ -129,6 +134,13 @@ class Table:
         except RuntimeError as e:
             raise MdqlError(str(e)) from None
 
+    def validate_file(self, filename: str) -> list[str]:
+        """Validate one file in this table against the schema."""
+        try:
+            return list(self._rust.validate_file(filename))
+        except RuntimeError as e:
+            raise MdqlError(str(e)) from None
+
     def __repr__(self) -> str:
         return f"Table({str(self.path)!r})"
 
@@ -206,9 +218,56 @@ class Database:
         except (ValueError, RuntimeError) as e:
             raise MdqlError(str(e)) from None
 
+    def validate(self) -> list[str]:
+        """Validate every table plus foreign keys.
+
+        Each error reads ``table/file.md: message``. An empty list means valid.
+        """
+        try:
+            return list(self._rust.validate())
+        except RuntimeError as e:
+            raise MdqlError(str(e)) from None
+
+    def validate_file(self, table_name: str, filename: str) -> list[str]:
+        """Validate one file in ``table_name``, including its foreign keys."""
+        try:
+            return list(self._rust.validate_file(table_name, filename))
+        except RuntimeError as e:
+            raise MdqlError(str(e)) from None
+
     @property
     def view_names(self) -> list[str]:
         return self._rust.view_names
 
     def __repr__(self) -> str:
         return f"Database({str(self.path)!r})"
+
+
+def validate(path: str | Path) -> list[str]:
+    """Validate a database folder, a table folder, or a single ``.md`` file.
+
+    A single file inside a database is also checked against its foreign keys.
+    Passing a ``_mdql.md`` validates that schema. Returns error strings; an
+    empty list means valid. Raises ``MdqlError`` when the path is not part of
+    an MDQL table or database.
+    """
+    p = Path(path)
+    if p.is_file():
+        if p.suffix != ".md":
+            raise MdqlError(f"{p} is not a .md file")
+        table_dir = p.resolve().parent
+        if p.name == "_mdql.md":
+            if _is_database_dir(str(table_dir)):
+                Database(table_dir)
+            else:
+                Table(table_dir)
+            return []
+        if not (table_dir / "_mdql.md").exists():
+            raise MdqlError(f"{p} is not in an mdql table: no _mdql.md in {table_dir}")
+        table = Table(table_dir)
+        if _is_database_dir(str(table_dir.parent)):
+            return Database(table_dir.parent).validate_file(table.name, p.name)
+        return table.validate_file(p.name)
+    if _is_database_dir(str(p)):
+        return Database(p).validate()
+    return Table(p).validate()

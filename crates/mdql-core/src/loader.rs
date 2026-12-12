@@ -21,6 +21,18 @@ pub fn load_table(
     Ok((schema, rows, errors))
 }
 
+/// Count the row files in a table folder: `.md` files other than `_mdql.md`.
+pub fn count_md_files(folder: &Path) -> crate::errors::Result<usize> {
+    Ok(std::fs::read_dir(folder)?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name_str = name.to_string_lossy();
+            name_str.ends_with(".md") && name_str != MDQL_FILENAME
+        })
+        .count())
+}
+
 /// Load with an optional mtime-based cache. Unchanged files are served from cache.
 pub fn load_table_cached(
     folder: &Path,
@@ -160,7 +172,7 @@ pub fn load_database(
     let mut children: Vec<_> = std::fs::read_dir(db_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join(MDQL_FILENAME).exists())
+        .filter(|p| crate::database::is_table_dir(p))
         .collect();
     children.sort();
 

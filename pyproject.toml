@@ -35,6 +35,9 @@ Homepage = "https://github.com/mdql-db/mdql"
 Repository = "https://github.com/mdql-db/mdql"
 Issues = "https://github.com/mdql-db/mdql/issues"
 
+[project.scripts]
+mdql = "mdql.cli:main"
+
 [project.optional-dependencies]
 pandas = ["pandas>=2.0"]
 polars = ["polars>=1.0"]

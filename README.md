@@ -11,8 +11,10 @@ Your database lives in git. Every insert, update, and migration is a readable di
 ```bash
 cargo install mdql          # from source via Cargo
 brew install mdql-db/tap/mdql  # macOS / Linux via Homebrew
-pip install mdql             # Python bindings
+pip install mdql             # Python bindings + `mdql` command (validate, query, schema)
 ```
+
+The `mdql` command in the Python wheel covers validate, query, and schema, so a Python project gets a CI gate without installing the Rust binary. `python -m mdql` works too. REPL, web client, create, inspect, stamp, rename, and sync are in the full CLI only.
 
 ## Quick start
 
@@ -197,11 +199,19 @@ mdql validate examples/
 ```
 
 ```
-Table 'strategies': 100 files valid
-Table 'backtests': 18 files valid
+backtests: 18 files
+strategies: 100 files, 99 valid, 1 invalid
+
+Schema errors:
+  strategies/bad-status.md: Field 'status' value 'BOGUS' not in allowed values: [...]
+
 Foreign key violations:
-  backtests/bt-broken.md: strategy = 'nonexistent.md' not found in strategies
+  backtests/bt-broken.md: strategy = 'nonexistent.md' not found in strategies.path
+
+1 schema error(s), 1 FK violation(s)
 ```
+
+The count is files on disk; an invalid file is still counted, so the summary line is accurate in exactly the case you read it for.
 
 NULL FK values are not violations — a backtest with no strategy set is valid.
 
@@ -551,11 +561,34 @@ table.merge_fields(["Entry Rules", "Exit Rules"], into="Trading Rules")  # secti
 ### Validation
 
 ```python
-errors = strategies.validate()
-# Returns: list of validation errors (schema + FK)
+import mdql
+
+errors = strategies.validate()                    # one table
+errors = strategies.validate_file("my-row.md")    # one file in a table
+errors = db.validate()                            # every table + FKs
+errors = db.validate_file("backtests", "bt.md")   # one file + the FKs it holds
+
+# Any path: database folder, table folder, or a single .md file
+errors = mdql.validate("docs/")
+errors = mdql.validate("docs/decisions/0007-some-decision.md")
+# Returns: list of error strings; [] means valid. Database-level errors read `table/file.md: message`.
 ```
 
 All writes are validated against the schema and rolled back on failure. The `created` timestamp is always preserved on `replace` and `update`; `modified` is always set to today.
+
+## Example: a project control plane
+
+[`examples/control-plane/`](examples/control-plane/) is a database to copy into a repo for decisions, meeting minutes, and tickets:
+
+```bash
+cp -r examples/control-plane docs
+```
+
+- `decisions` is strict: `Context`, `Decision`, `Evidence`, `Consequences` all required, unknown sections rejected. A rejected idea keeps its numbers, so nobody proposes it again at full cost.
+- `minutes` is loose: one required `## Notes` column with `###` sub-headings. Discussion is narrative.
+- `work_items` are tickets with required `Goal` and `Acceptance`. `parent`, `depends_on`, `decisions`, and `minutes` are foreign keys, so a ticket pointing at a deleted ticket or an unwritten decision fails validation. Ids outside the database go in `external`.
+
+Each `_mdql.md` carries field notes explaining the choices. A database nested inside another database's folder is skipped when the outer one loads its tables.
 
 ## CLI commands
 
@@ -836,14 +869,19 @@ mdql create examples/strategies/ \
 
 For `string[]` fields, use comma-separated values: `-s 'categories=funding-rates,defi'`
 
-### `mdql validate <folder>`
+### `mdql validate <path>`
 
-Validate all markdown files against the schema. Works on a single table or a database directory.
+Validate markdown files against the schema. `<path>` is a table folder, a database folder, or a single `.md` file.
 
 ```bash
 mdql validate examples/strategies/
 # All 100 files valid in table 'strategies'
+
+mdql validate examples/strategies/funding-rate-fade.md
+# examples/strategies/funding-rate-fade.md: valid
 ```
+
+A single file is checked against its table's schema, and against the foreign keys it holds when the table is inside a database. That is the write-then-validate loop for an agent: write the file directly, validate that file, fix, repeat. Passing a `_mdql.md` validates the schema itself.
 
 Invalid files get clear error messages:
 

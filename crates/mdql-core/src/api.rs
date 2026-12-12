@@ -882,6 +882,109 @@ impl Table {
         )?;
         Ok(errors)
     }
+
+    /// Validate the whole table and report file counts alongside the errors.
+    pub fn validate_report(&self) -> crate::errors::Result<TableValidation> {
+        let (_, rows, errors) = crate::loader::load_table(&self.path)?;
+        Ok(TableValidation {
+            table: self.schema.table.clone(),
+            files: crate::loader::count_md_files(&self.path)?,
+            valid: rows.len(),
+            errors,
+        })
+    }
+
+    /// Validate a single file in this table against the schema.
+    ///
+    /// A file that fails to parse is reported as a `ParseError` validation
+    /// error, matching what a full-table validation would report for it.
+    pub fn validate_file(&self, filename: &str) -> crate::errors::Result<Vec<ValidationError>> {
+        let fname = normalize_filename(filename);
+        if fname == MDQL_FILENAME {
+            return Err(MdqlError::General(format!(
+                "{} is the table schema, not a row",
+                MDQL_FILENAME
+            )));
+        }
+        let filepath = self.path.join(&fname);
+        if !filepath.is_file() {
+            return Err(MdqlError::General(format!(
+                "File not found: {}",
+                filepath.display()
+            )));
+        }
+        match parse_file(
+            &filepath,
+            Some(&self.path),
+            self.schema.rules.normalize_numbered_headings,
+        ) {
+            Ok(parsed) => Ok(validate_file(&parsed, &self.schema)),
+            Err(e) => Ok(vec![ValidationError {
+                file_path: fname,
+                error_type: crate::errors::ValidationErrorKind::ParseError,
+                field: None,
+                message: e.to_string(),
+                line_number: None,
+            }]),
+        }
+    }
+}
+
+// ── Validation reports ────────────────────────────────────────────────────
+
+/// Outcome of validating one table.
+#[derive(Debug, Clone)]
+pub struct TableValidation {
+    pub table: String,
+    /// `.md` files on disk, excluding `_mdql.md`.
+    pub files: usize,
+    /// Files that parsed and passed schema validation.
+    pub valid: usize,
+    /// Schema and parse errors for this table.
+    pub errors: Vec<ValidationError>,
+}
+
+impl TableValidation {
+    pub fn invalid(&self) -> usize {
+        self.files.saturating_sub(self.valid)
+    }
+}
+
+/// Outcome of validating a whole database.
+#[derive(Debug, Clone)]
+pub struct DatabaseValidation {
+    /// One entry per table, sorted by table name. Error paths are `table/file.md`.
+    pub tables: Vec<TableValidation>,
+    pub fk_errors: Vec<ValidationError>,
+}
+
+impl DatabaseValidation {
+    /// Schema errors from every table followed by foreign key errors.
+    pub fn errors(&self) -> Vec<ValidationError> {
+        self.tables
+            .iter()
+            .flat_map(|t| t.errors.iter().cloned())
+            .chain(self.fk_errors.iter().cloned())
+            .collect()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.fk_errors.is_empty() && self.tables.iter().all(|t| t.errors.is_empty())
+    }
+}
+
+/// Rewrite an error's path to `table/file.md` so database-wide reports say
+/// which table a file belongs to. FK errors already use this form.
+fn qualify_error_path(table: &str, mut e: ValidationError) -> ValidationError {
+    if e.file_path.starts_with(&format!("{}/", table)) {
+        return e;
+    }
+    let base = Path::new(&e.file_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| e.file_path.clone());
+    e.file_path = format!("{}/{}", table, base);
+    e
 }
 
 // ── Database ──────────────────────────────────────────────────────────────
@@ -901,7 +1004,7 @@ impl Database {
         let mut children: Vec<_> = std::fs::read_dir(&path)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join(MDQL_FILENAME).exists())
+            .filter(|p| crate::database::is_table_dir(p))
             .collect();
         children.sort();
 
@@ -1113,6 +1216,76 @@ impl Database {
         self.config = load_database_config(&self.path)?;
 
         Ok(format!("RENAME TABLE {} → {}", old_name, new_name))
+    }
+
+    /// Load every table once, returning per-table reports and the rows map
+    /// that foreign key validation needs.
+    fn load_for_validation(
+        &self,
+    ) -> crate::errors::Result<(Vec<TableValidation>, HashMap<String, (Schema, Vec<Row>)>)> {
+        let mut reports = Vec::new();
+        let mut loaded = HashMap::new();
+        for name in self.table_names() {
+            let table = &self.tables[&name];
+            let (schema, rows, errors) = crate::loader::load_table(&table.path)?;
+            reports.push(TableValidation {
+                table: name.clone(),
+                files: crate::loader::count_md_files(&table.path)?,
+                valid: rows.len(),
+                errors: errors
+                    .into_iter()
+                    .map(|e| qualify_error_path(&name, e))
+                    .collect(),
+            });
+            loaded.insert(name, (schema, rows));
+        }
+        Ok((reports, loaded))
+    }
+
+    /// Validate every table plus foreign keys, with per-table file counts.
+    pub fn validate_report(&self) -> crate::errors::Result<DatabaseValidation> {
+        let (tables, loaded) = self.load_for_validation()?;
+        let fk_errors = crate::validator::validate_foreign_keys(&self.config, &loaded);
+        Ok(DatabaseValidation { tables, fk_errors })
+    }
+
+    /// Validate every table plus foreign keys. Error paths are `table/file.md`.
+    pub fn validate(&self) -> crate::errors::Result<Vec<ValidationError>> {
+        Ok(self.validate_report()?.errors())
+    }
+
+    /// Validate one file: its schema errors, then any foreign key it breaks.
+    /// Error paths are `table/file.md`.
+    pub fn validate_file(
+        &self,
+        table: &str,
+        filename: &str,
+    ) -> crate::errors::Result<Vec<ValidationError>> {
+        let t = self.tables.get(table).ok_or_else(|| {
+            MdqlError::General(format!(
+                "Table '{}' not found in database '{}'",
+                table, self.config.name
+            ))
+        })?;
+        let fname = normalize_filename(filename);
+        let mut errors: Vec<ValidationError> = t
+            .validate_file(&fname)?
+            .into_iter()
+            .map(|e| qualify_error_path(table, e))
+            .collect();
+
+        // FK checks only run on rows that passed schema validation, same as
+        // a full database validation.
+        if errors.is_empty() && self.config.foreign_keys.iter().any(|fk| fk.from_table == table) {
+            let (_, loaded) = self.load_for_validation()?;
+            let target = format!("{}/{}", table, fname);
+            errors.extend(
+                crate::validator::validate_foreign_keys(&self.config, &loaded)
+                    .into_iter()
+                    .filter(|e| e.file_path == target),
+            );
+        }
+        Ok(errors)
     }
 }
 
