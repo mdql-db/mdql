@@ -1071,3 +1071,6 @@ examples/           # example data (strategies, backtests)
 ## License
 
 AGPL-3.0. Commercial licenses available — see [LICENSE.md](LICENSE.md).
+
+Contributions require the CLA in that file, which is what keeps the dual
+license possible. See [CONTRIBUTING.md](CONTRIBUTING.md).
