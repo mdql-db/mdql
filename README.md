@@ -625,6 +625,53 @@ mdql query examples/strategies/ \
 
 Supported WHERE operators: `=`, `!=`, `<`, `>`, `<=`, `>=`, `LIKE`, `IN`, `IS NULL`, `IS NOT NULL`, `AND`, `OR`
 
+### Transpose
+
+`--transpose` (`-T`) swaps rows and columns, the way `.T` does in pandas. A row
+with twenty fields reads down the screen instead of off the right edge:
+
+```bash
+mdql query examples/ "SELECT title, status, mechanism, safety, composite FROM strategies LIMIT 1" -T
+```
+
+```
+field      value
+---------  --------------------------------------------------------
+title      Aave Bad Debt Accumulation — Protocol Insurance Module...
+status     HYPOTHESIS
+mechanism  6
+safety     5
+composite  150
+```
+
+The first column is `field` and holds the original column names. One column
+follows per result row: `value` for a single row, and the row's ordinal
+(`0`, `1`, …) otherwise, matching pandas' default RangeIndex.
+
+```bash
+mdql query examples/ "SELECT title, composite FROM strategies LIMIT 2" -T --format csv
+# field,0,1
+# title,Aave Bad Debt Accumulation — ...,Aave Safety Module Slashing — ...
+# composite,150,150
+```
+
+Transpose is a transform on the result set, not on the rendering, so
+`--format json` and `--format csv` transpose too, and values keep their types.
+It also works on `mdql inspect`.
+
+In Python the same transform is `mdql.transpose(rows, columns)`, and the wheel's
+CLI takes `-T` as well:
+
+```python
+from mdql import Database, transpose
+
+rows, _ = Database("examples/").query("SELECT title, composite FROM strategies LIMIT 1")
+rows, columns = transpose(rows)
+```
+
+A DataFrame already has `.T`, so reach for `transpose` when you are not going
+through pandas.
+
 Boolean columns compare against the literals `true`/`false` (case-insensitive): `WHERE enabled = true`. They also work in INSERT/UPDATE values: `SET enabled = false`.
 
 `SELECT DISTINCT` deduplicates on the projected columns (before ORDER BY and LIMIT):

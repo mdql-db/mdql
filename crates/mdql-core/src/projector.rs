@@ -1,18 +1,19 @@
 //! Format query/inspect results for output.
 
+use std::collections::HashMap;
+
 use crate::model::{Row, Value};
 
-pub fn format_results(
-    rows: &[Row],
-    columns: Option<&[String]>,
-    output_format: &str,
-    truncate: usize,
-) -> String {
-    if rows.is_empty() {
-        return "No results.".to_string();
-    }
+/// Name of the column that holds the original column names after a transpose.
+pub const TRANSPOSE_FIELD_COLUMN: &str = "field";
 
-    let cols: Vec<String> = match columns {
+/// Label used for the single data column when transposing a one-row result.
+pub const TRANSPOSE_VALUE_COLUMN: &str = "value";
+
+/// Resolve the column list for a result set, deriving it from the rows in key
+/// order when the caller has none (e.g. `inspect`, which has no projection).
+pub fn resolve_columns(rows: &[Row], columns: Option<&[String]>) -> Vec<String> {
+    match columns {
         Some(c) => c.to_vec(),
         None => {
             let mut seen: Vec<String> = Vec::new();
@@ -26,7 +27,78 @@ pub fn format_results(
             }
             seen
         }
+    }
+}
+
+/// Transpose a result set — columns become rows, rows become columns, the way
+/// `DataFrame.T` does in pandas.
+///
+/// The first output column is `field` and carries the original column names.
+/// One column follows per input row, labelled `value` when there is a single
+/// row and by the row's ordinal (`0`, `1`, …) otherwise, which mirrors pandas'
+/// default RangeIndex. Values keep their types, so `--format json` and
+/// `--format csv` transpose as faithfully as the table renderer does.
+pub fn transpose_results(rows: &[Row], columns: &[String]) -> (Vec<Row>, Vec<String>) {
+    if rows.is_empty() || columns.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let labels: Vec<String> = if rows.len() == 1 {
+        vec![TRANSPOSE_VALUE_COLUMN.to_string()]
+    } else {
+        (0..rows.len()).map(|i| i.to_string()).collect()
     };
+
+    let mut out_cols = Vec::with_capacity(labels.len() + 1);
+    out_cols.push(TRANSPOSE_FIELD_COLUMN.to_string());
+    out_cols.extend(labels.iter().cloned());
+
+    let out_rows: Vec<Row> = columns
+        .iter()
+        .map(|col| {
+            let mut out: Row = HashMap::with_capacity(labels.len() + 1);
+            out.insert(
+                TRANSPOSE_FIELD_COLUMN.to_string(),
+                Value::String(col.clone()),
+            );
+            for (i, label) in labels.iter().enumerate() {
+                let v = rows[i].get(col).cloned().unwrap_or(Value::Null);
+                out.insert(label.clone(), v);
+            }
+            out
+        })
+        .collect();
+
+    (out_rows, out_cols)
+}
+
+/// `format_results`, optionally transposing the result set first.
+pub fn format_results_with(
+    rows: &[Row],
+    columns: Option<&[String]>,
+    output_format: &str,
+    truncate: usize,
+    transpose: bool,
+) -> String {
+    if !transpose {
+        return format_results(rows, columns, output_format, truncate);
+    }
+    let cols = resolve_columns(rows, columns);
+    let (t_rows, t_cols) = transpose_results(rows, &cols);
+    format_results(&t_rows, Some(&t_cols), output_format, truncate)
+}
+
+pub fn format_results(
+    rows: &[Row],
+    columns: Option<&[String]>,
+    output_format: &str,
+    truncate: usize,
+) -> String {
+    if rows.is_empty() {
+        return "No results.".to_string();
+    }
+
+    let cols = resolve_columns(rows, columns);
 
     match output_format {
         "json" => format_json(rows, &cols),
@@ -294,5 +366,99 @@ fn truncate_str(s: &str, max_len: usize) -> String {
         format!("{}...", truncated)
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(pairs: &[(&str, Value)]) -> Row {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    #[test]
+    fn transpose_single_row_uses_value_column() {
+        let rows = vec![row(&[
+            ("title", Value::String("alpha".into())),
+            ("score", Value::Int(7)),
+        ])];
+        let cols = vec!["title".to_string(), "score".to_string()];
+        let (t_rows, t_cols) = transpose_results(&rows, &cols);
+
+        assert_eq!(t_cols, vec!["field".to_string(), "value".to_string()]);
+        assert_eq!(t_rows.len(), 2);
+        assert_eq!(t_rows[0]["field"], Value::String("title".into()));
+        assert_eq!(t_rows[0]["value"], Value::String("alpha".into()));
+        assert_eq!(t_rows[1]["field"], Value::String("score".into()));
+        assert_eq!(t_rows[1]["value"], Value::Int(7));
+    }
+
+    #[test]
+    fn transpose_many_rows_uses_ordinal_columns() {
+        let rows = vec![
+            row(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
+            row(&[("a", Value::Int(3)), ("b", Value::Int(4))]),
+        ];
+        let cols = vec!["a".to_string(), "b".to_string()];
+        let (t_rows, t_cols) = transpose_results(&rows, &cols);
+
+        assert_eq!(t_cols, vec!["field".to_string(), "0".to_string(), "1".to_string()]);
+        assert_eq!(t_rows[0]["0"], Value::Int(1));
+        assert_eq!(t_rows[0]["1"], Value::Int(3));
+        assert_eq!(t_rows[1]["0"], Value::Int(2));
+        assert_eq!(t_rows[1]["1"], Value::Int(4));
+    }
+
+    #[test]
+    fn double_transpose_puts_the_pairs_back_in_rows() {
+        let rows = vec![row(&[
+            ("title", Value::String("alpha".into())),
+            ("score", Value::Int(7)),
+        ])];
+        let cols = vec!["title".to_string(), "score".to_string()];
+        let (once, once_cols) = transpose_results(&rows, &cols);
+        let (twice, twice_cols) = transpose_results(&once, &once_cols);
+
+        assert_eq!(
+            twice_cols,
+            vec!["field".to_string(), "0".to_string(), "1".to_string()]
+        );
+        assert_eq!(twice[0]["field"], Value::String("field".into()));
+        assert_eq!(twice[0]["0"], Value::String("title".into()));
+        assert_eq!(twice[0]["1"], Value::String("score".into()));
+        assert_eq!(twice[1]["field"], Value::String("value".into()));
+        assert_eq!(twice[1]["0"], Value::String("alpha".into()));
+        assert_eq!(twice[1]["1"], Value::Int(7));
+    }
+
+    #[test]
+    fn transpose_fills_missing_keys_with_null() {
+        let rows = vec![
+            row(&[("a", Value::Int(1))]),
+            row(&[("b", Value::Int(2))]),
+        ];
+        let cols = vec!["a".to_string(), "b".to_string()];
+        let (t_rows, _) = transpose_results(&rows, &cols);
+        assert_eq!(t_rows[0]["1"], Value::Null);
+        assert_eq!(t_rows[1]["0"], Value::Null);
+    }
+
+    #[test]
+    fn transpose_of_empty_is_empty() {
+        let (r, c) = transpose_results(&[], &["a".to_string()]);
+        assert!(r.is_empty());
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn format_results_with_transposes_csv() {
+        let rows = vec![row(&[
+            ("title", Value::String("alpha".into())),
+            ("score", Value::Int(7)),
+        ])];
+        let cols = vec!["title".to_string(), "score".to_string()];
+        let out = format_results_with(&rows, Some(&cols), "csv", 0, true);
+        assert_eq!(out, "field,value\ntitle,alpha\nscore,7\n");
     }
 }

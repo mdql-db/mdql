@@ -10,7 +10,7 @@ use mdql_core::errors::{MdqlError, ValidationErrorKind};
 use mdql_core::executor::{self, QueryResult};
 use mdql_core::loader::load_table;
 use mdql_core::model::Value;
-use mdql_core::projector::format_results;
+use mdql_core::projector::{format_results, format_results_with};
 use mdql_core::schema::{MDQL_FILENAME, load_schema};
 
 #[derive(Parser)]
@@ -45,6 +45,9 @@ enum Commands {
         /// Max chars per cell in table mode
         #[arg(short, long, default_value = "80")]
         truncate: usize,
+        /// Swap rows and columns, like .T in pandas
+        #[arg(short = 'T', long)]
+        transpose: bool,
         /// Show what a DELETE would do without executing
         #[arg(long)]
         dry_run: bool,
@@ -73,6 +76,9 @@ enum Commands {
         /// Max chars per cell in table mode
         #[arg(short, long, default_value = "80")]
         truncate: usize,
+        /// Swap rows and columns, like .T in pandas
+        #[arg(short = 'T', long)]
+        transpose: bool,
     },
     /// Print the effective schema
     Schema {
@@ -197,8 +203,9 @@ fn main() {
             sql,
             format,
             truncate,
+            transpose,
             dry_run,
-        }) => cmd_query(&folder, &sql, &format, truncate, dry_run),
+        }) => cmd_query(&folder, &sql, &format, truncate, transpose, dry_run),
         Some(Commands::Create {
             folder,
             set_fields,
@@ -209,7 +216,8 @@ fn main() {
             file,
             format,
             truncate,
-        }) => cmd_inspect(&folder, file.as_deref(), &format, truncate),
+            transpose,
+        }) => cmd_inspect(&folder, file.as_deref(), &format, truncate, transpose),
         Some(Commands::Schema { folder }) => cmd_schema(&folder),
         Some(Commands::Stamp { folder }) => cmd_stamp(&folder),
         Some(Commands::Rename {
@@ -442,6 +450,7 @@ fn cmd_query(
     sql: &str,
     format: &str,
     truncate: usize,
+    transpose: bool,
     dry_run: bool,
 ) -> Result<(), MdqlError> {
     if dry_run {
@@ -451,7 +460,10 @@ fn cmd_query(
     print_fk_warnings(&warnings);
     match result {
         QueryResult::Rows { rows, columns } => {
-            println!("{}", format_results(&rows, Some(&columns), format, truncate));
+            println!(
+                "{}",
+                format_results_with(&rows, Some(&columns), format, truncate, transpose)
+            );
         }
         QueryResult::Message(msg) => {
             println!("{}", msg);
@@ -589,6 +601,7 @@ fn cmd_inspect(
     file: Option<&str>,
     format: &str,
     truncate: usize,
+    transpose: bool,
 ) -> Result<(), MdqlError> {
     let (_schema, mut rows, _errors) = load_table(folder)?;
 
@@ -606,7 +619,10 @@ fn cmd_inspect(
         }
     }
 
-    println!("{}", format_results(&rows, None, format, truncate));
+    println!(
+        "{}",
+        format_results_with(&rows, None, format, truncate, transpose)
+    );
     Ok(())
 }
 

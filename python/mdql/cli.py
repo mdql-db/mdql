@@ -17,6 +17,7 @@ from pathlib import Path
 from mdql._native import is_database_dir
 from mdql.api import Database, Table, validate
 from mdql.errors import MdqlError
+from mdql.projector import transpose
 
 FULL_CLI_ONLY = {
     "create", "inspect", "stamp", "repl", "rename", "rename-table",
@@ -86,6 +87,8 @@ def _cmd_query(args: argparse.Namespace) -> int:
     target = _open(Path(args.path))
     if _is_select(args.sql):
         rows, columns = target.query(args.sql)
+        if args.transpose:
+            rows, columns = transpose(rows, columns)
         _print_rows(rows, columns, args.format, args.truncate)
     elif isinstance(target, Database):
         print(target.execute(args.sql))
@@ -141,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("sql")
     q.add_argument("--format", choices=["table", "json", "csv"], default="table")
     q.add_argument("-t", "--truncate", type=int, default=80)
+    q.add_argument(
+        "-T", "--transpose", action="store_true",
+        help="swap rows and columns, like .T in pandas",
+    )
     q.set_defaults(func=_cmd_query)
 
     s = sub.add_parser("schema", help="Print the effective schema")
