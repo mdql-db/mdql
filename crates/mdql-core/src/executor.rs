@@ -18,6 +18,28 @@ pub enum QueryResult {
     Message(String),
 }
 
+/// Reject a table name that would escape the database directory.
+///
+/// Table names become directory names under the database root, so a separator
+/// or a `..` component is never legitimate. Backtick-quoted identifiers carry
+/// their contents through verbatim, which let
+/// ``INSERT INTO `../other` (…)`` write a row file outside the database.
+fn check_table_name(name: &str) -> crate::errors::Result<()> {
+    let bad = name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || Path::new(name)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)));
+    if bad {
+        return Err(MdqlError::QueryExecution(format!(
+            "Invalid table name '{}': must name a table in the database, not a path",
+            name
+        )));
+    }
+    Ok(())
+}
+
 pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Vec<ValidationError>)> {
     let stmt = parse_query(sql)?;
     let is_db = is_database_dir(path);
@@ -153,6 +175,7 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
                     "CASCADE/RESTRICT requires a database directory".into(),
                 ));
             }
+            check_table_name(&dq.table)?;
             let config = load_database_config(path)?;
             if config.views.iter().any(|v| v.name == dq.table) {
                 return Err(MdqlError::QueryExecution(format!(
@@ -220,6 +243,7 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
                 }
             }
             let table_path = if is_db {
+                check_table_name(stmt.table_name())?;
                 path.join(stmt.table_name())
             } else {
                 path.to_path_buf()

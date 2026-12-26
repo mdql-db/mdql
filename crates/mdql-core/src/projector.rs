@@ -362,6 +362,11 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     let s = s.replace('\n', " ");
     let s = s.trim();
     if s.chars().count() > max_len {
+        // `--truncate 1` would underflow `max_len - 3`; below the width of the
+        // ellipsis there is nothing to show but the ellipsis.
+        if max_len <= 3 {
+            return ".".repeat(max_len);
+        }
         let truncated: String = s.chars().take(max_len - 3).collect();
         format!("{}...", truncated)
     } else {

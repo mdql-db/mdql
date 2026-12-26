@@ -32,8 +32,30 @@ static SLUGIFY_WHITESPACE: LazyLock<Regex> =
 static SLUGIFY_MULTI_DASH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-+").unwrap());
 
-fn normalize_filename(name: &str) -> String {
-    if name.ends_with(".md") { name.to_string() } else { format!("{}.md", name) }
+/// Reject a row filename that would escape the table directory.
+///
+/// A row file always sits directly in its table folder, so a separator or a
+/// `..` component in the name is never legitimate — and `path.join()` would
+/// happily follow it out of the database.
+fn check_row_filename(name: &str) -> crate::errors::Result<()> {
+    let bad = name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || Path::new(name)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)));
+    if bad {
+        return Err(MdqlError::General(format!(
+            "Invalid filename '{}': must be a plain file name inside the table folder",
+            name
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_filename(name: &str) -> crate::errors::Result<String> {
+    check_row_filename(name)?;
+    Ok(if name.ends_with(".md") { name.to_string() } else { format!("{}.md", name) })
 }
 
 pub fn slugify(text: &str, max_length: usize) -> String {
@@ -43,8 +65,11 @@ pub fn slugify(text: &str, max_length: usize) -> String {
     let slug = SLUGIFY_WHITESPACE.replace_all(&slug, "-");
     let slug = SLUGIFY_MULTI_DASH.replace_all(&slug, "-");
     let slug = slug.trim_matches('-').to_string();
-    if slug.len() > max_length {
-        slug[..max_length].trim_end_matches('-').to_string()
+    // Count characters, not bytes: slicing a byte index out of a non-ASCII
+    // title used to land mid-codepoint and panic.
+    if slug.chars().count() > max_length {
+        let truncated: String = slug.chars().take(max_length).collect();
+        truncated.trim_end_matches('-').to_string()
     } else {
         slug
     }
@@ -382,7 +407,7 @@ impl Table {
             }
         };
 
-        let fname = normalize_filename(&fname);
+        let fname = normalize_filename(&fname)?;
 
         let filepath = self.path.join(&fname);
 
@@ -445,7 +470,7 @@ impl Table {
         data: &HashMap<String, Value>,
         body: Option<&str>,
     ) -> crate::errors::Result<PathBuf> {
-        let fname = normalize_filename(filename);
+        let fname = normalize_filename(filename)?;
 
         let filepath = self.path.join(&fname);
         if !filepath.exists() {
@@ -506,7 +531,7 @@ impl Table {
     }
 
     fn delete_no_lock(&self, filename: &str) -> crate::errors::Result<PathBuf> {
-        let fname = normalize_filename(filename);
+        let fname = normalize_filename(filename)?;
 
         let filepath = self.path.join(&fname);
         if !filepath.exists() {
@@ -899,7 +924,7 @@ impl Table {
     /// A file that fails to parse is reported as a `ParseError` validation
     /// error, matching what a full-table validation would report for it.
     pub fn validate_file(&self, filename: &str) -> crate::errors::Result<Vec<ValidationError>> {
-        let fname = normalize_filename(filename);
+        let fname = normalize_filename(filename)?;
         if fname == MDQL_FILENAME {
             return Err(MdqlError::General(format!(
                 "{} is the table schema, not a row",
@@ -1041,8 +1066,8 @@ impl Database {
         old_filename: &str,
         new_filename: &str,
     ) -> crate::errors::Result<String> {
-        let old_name = normalize_filename(old_filename);
-        let new_name = normalize_filename(new_filename);
+        let old_name = normalize_filename(old_filename)?;
+        let new_name = normalize_filename(new_filename)?;
 
         let table = self.tables.get(table_name).ok_or_else(|| {
             MdqlError::General(format!("Table '{}' not found", table_name))
@@ -1267,7 +1292,7 @@ impl Database {
                 table, self.config.name
             ))
         })?;
-        let fname = normalize_filename(filename);
+        let fname = normalize_filename(filename)?;
         let mut errors: Vec<ValidationError> = t
             .validate_file(&fname)?
             .into_iter()

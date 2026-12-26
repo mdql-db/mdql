@@ -27,6 +27,38 @@ pub struct SyncConfig {
     pub ssh_key: Option<String>,
 }
 
+impl SyncConfig {
+    /// Check the fields before they reach ssh's argument list.
+    ///
+    /// `_mdql.md` travels with a cloned database, so these strings are
+    /// attacker-controlled whenever the database is. ssh reads any argument
+    /// that starts with '-' as an option, and `-oProxyCommand=…` runs a
+    /// command on the machine doing the sync. Checked here rather than at load
+    /// so a bad sync block does not make the database unqueryable.
+    pub fn check(&self) -> crate::errors::Result<()> {
+        for (field, value) in [
+            ("remote_host", Some(&self.remote_host)),
+            ("remote_path", Some(&self.remote_path)),
+            ("ssh_key", self.ssh_key.as_ref()),
+        ] {
+            let Some(v) = value else { continue };
+            if v.starts_with('-') {
+                return Err(MdqlError::DatabaseConfig(format!(
+                    "{}: sync.{} must not start with '-' (ssh would read it as an option)",
+                    MDQL_FILENAME, field
+                )));
+            }
+        }
+        if self.remote_host.is_empty() || self.remote_path.is_empty() {
+            return Err(MdqlError::DatabaseConfig(format!(
+                "{}: sync.remote_host and sync.remote_path must not be empty",
+                MDQL_FILENAME
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
     pub name: String,
