@@ -981,20 +981,27 @@ pub struct DatabaseValidation {
     /// One entry per table, sorted by table name. Error paths are `table/file.md`.
     pub tables: Vec<TableValidation>,
     pub fk_errors: Vec<ValidationError>,
+    /// Views that could not be materialized. A broken view used to be dropped
+    /// without a word, so `validate` said the database was fine and querying
+    /// the view said the table did not exist.
+    pub view_errors: Vec<ValidationError>,
 }
 
 impl DatabaseValidation {
-    /// Schema errors from every table followed by foreign key errors.
+    /// Schema errors from every table, then foreign key errors, then view errors.
     pub fn errors(&self) -> Vec<ValidationError> {
         self.tables
             .iter()
             .flat_map(|t| t.errors.iter().cloned())
             .chain(self.fk_errors.iter().cloned())
+            .chain(self.view_errors.iter().cloned())
             .collect()
     }
 
     pub fn is_valid(&self) -> bool {
-        self.fk_errors.is_empty() && self.tables.iter().all(|t| t.errors.is_empty())
+        self.fk_errors.is_empty()
+            && self.view_errors.is_empty()
+            && self.tables.iter().all(|t| t.errors.is_empty())
     }
 }
 
@@ -1269,9 +1276,14 @@ impl Database {
 
     /// Validate every table plus foreign keys, with per-table file counts.
     pub fn validate_report(&self) -> crate::errors::Result<DatabaseValidation> {
-        let (tables, loaded) = self.load_for_validation()?;
+        let (tables, mut loaded) = self.load_for_validation()?;
         let fk_errors = crate::validator::validate_foreign_keys(&self.config, &loaded);
-        Ok(DatabaseValidation { tables, fk_errors })
+        let view_errors = crate::loader::materialize_views(&self.config, &mut loaded);
+        Ok(DatabaseValidation {
+            tables,
+            fk_errors,
+            view_errors,
+        })
     }
 
     /// Validate every table plus foreign keys. Error paths are `table/file.md`.

@@ -186,39 +186,83 @@ pub fn load_database(
     let fk_errors = crate::validator::validate_foreign_keys(&db_config, &tables);
     all_errors.extend(fk_errors);
 
-    // Materialize views
+    all_errors.extend(materialize_views(&db_config, &mut tables));
+
+    Ok((db_config, tables, all_errors))
+}
+
+fn view_error(name: &str, message: String) -> ValidationError {
+    ValidationError {
+        file_path: MDQL_FILENAME.to_string(),
+        error_type: crate::errors::ValidationErrorKind::ViewError,
+        field: Some(name.to_string()),
+        message,
+        line_number: None,
+    }
+}
+
+/// Materialize every view into `tables`, in dependency order.
+///
+/// A view may read another view, so the order the definitions happen to sit in
+/// `_mdql.md` is not the order they can be built in. Each pass materializes
+/// whatever now resolves; passes repeat while any view succeeds. Whatever is
+/// left after that cannot be built at all — an unknown table, or a cycle — and
+/// is reported rather than quietly dropped, which is what used to happen: the
+/// view simply did not exist and querying it said the table was not found.
+pub fn materialize_views(
+    db_config: &DatabaseConfig,
+    tables: &mut HashMap<String, (Schema, Vec<Row>)>,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let mut pending: Vec<&crate::database::ViewDef> = Vec::new();
+
     for view_def in &db_config.views {
         if tables.contains_key(&view_def.name) {
-            all_errors.push(ValidationError {
-                file_path: MDQL_FILENAME.to_string(),
-                error_type: crate::errors::ValidationErrorKind::ViewError,
-                field: Some(view_def.name.clone()),
-                message: format!(
-                    "View '{}' conflicts with existing table name",
-                    view_def.name
-                ),
-                line_number: None,
-            });
+            errors.push(view_error(
+                &view_def.name,
+                format!("View '{}' conflicts with existing table name", view_def.name),
+            ));
             continue;
         }
+        pending.push(view_def);
+    }
 
-        match materialize_view(view_def, &tables) {
-            Ok((schema, rows)) => {
-                tables.insert(view_def.name.clone(), (schema, rows));
+    let mut last_error: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut progressed = false;
+        let mut still_pending = Vec::with_capacity(pending.len());
+
+        for view_def in pending {
+            match materialize_view(view_def, tables) {
+                Ok((schema, rows)) => {
+                    tables.insert(view_def.name.clone(), (schema, rows));
+                    progressed = true;
+                }
+                Err(e) => {
+                    last_error.insert(view_def.name.clone(), e.to_string());
+                    still_pending.push(view_def);
+                }
             }
-            Err(e) => {
-                all_errors.push(ValidationError {
-                    file_path: MDQL_FILENAME.to_string(),
-                    error_type: crate::errors::ValidationErrorKind::ViewError,
-                    field: Some(view_def.name.clone()),
-                    message: format!("View '{}': {}", view_def.name, e),
-                    line_number: None,
-                });
-            }
+        }
+
+        pending = still_pending;
+        if pending.is_empty() || !progressed {
+            break;
         }
     }
 
-    Ok((db_config, tables, all_errors))
+    for view_def in pending {
+        let detail = last_error
+            .get(&view_def.name)
+            .cloned()
+            .unwrap_or_else(|| "could not be materialized".to_string());
+        errors.push(view_error(
+            &view_def.name,
+            format!("View '{}': {}", view_def.name, detail),
+        ));
+    }
+
+    errors
 }
 
 pub fn materialize_view(
@@ -237,25 +281,7 @@ pub fn materialize_view(
         }
     };
 
-    let (rows, columns) = if let Some(ref sub) = select.subquery {
-        let (sub_schema, sub_table_rows) = tables.get(&sub.table).ok_or_else(|| {
-            crate::errors::MdqlError::QueryExecution(format!(
-                "table '{}' not found in database",
-                sub.table
-            ))
-        })?;
-        crate::query_engine::execute_query(&select, sub_table_rows, sub_schema)?
-    } else if !select.joins.is_empty() {
-        crate::query_engine::execute_join_query(&select, tables)?
-    } else {
-        let (schema, table_rows) = tables.get(&select.table).ok_or_else(|| {
-            crate::errors::MdqlError::QueryExecution(format!(
-                "table '{}' not found in database",
-                select.table
-            ))
-        })?;
-        crate::query_engine::execute_query(&select, table_rows, schema)?
-    };
+    let (rows, columns) = crate::query_engine::execute_select(&select, tables)?;
 
     let schema = build_view_schema(&view_def.name, &columns, &rows);
     Ok((schema, rows))

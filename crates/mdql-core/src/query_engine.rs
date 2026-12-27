@@ -13,13 +13,210 @@ use crate::schema::Schema;
 pub fn execute_query(
     query: &SelectQuery,
     rows: &[Row],
-    _schema: &Schema,
+    schema: &Schema,
 ) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
     if let Some(ref sub) = query.subquery {
-        let (sub_rows, _sub_cols) = execute_inner(sub, rows, None)?;
-        return execute_inner(query, &sub_rows, None);
+        let (sub_rows, _sub_cols) = execute_inner_with_schema(sub, rows, None, Some(schema))?;
+        return execute_inner_with_schema(query, &sub_rows, None, Some(schema));
     }
-    execute_inner(query, rows, None)
+    execute_inner_with_schema(query, rows, None, Some(schema))
+}
+
+/// Execute a SELECT against a loaded database, resolving the subqueries in its
+/// WHERE clause and projection first.
+///
+/// Every path that runs a SELECT over a whole database goes through here: the
+/// executor for a direct query, `loader::materialize_view` for a view, and the
+/// CTE and subquery materializers below, so a subquery resolves the same way
+/// wherever it is written. Views and CTEs used to dispatch straight to
+/// `execute_query`, which sees one table and cannot resolve a subquery against
+/// the others — the subquery collapsed to NULL and the view returned no rows,
+/// with no error.
+pub fn execute_select(
+    query: &SelectQuery,
+    tables: &Tables,
+) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
+    let mut query = if query_has_subqueries(query) {
+        let mut q = query.clone();
+        materialize_subqueries(&mut q, tables)?;
+        std::borrow::Cow::Owned(q)
+    } else {
+        std::borrow::Cow::Borrowed(query)
+    };
+    let query = query.to_mut();
+
+    if !query.joins.is_empty() {
+        return execute_join_query(query, tables);
+    }
+
+    // `execute_query` resolves a FROM-subquery itself, against the rows of the
+    // table the subquery reads.
+    let source = query.subquery.as_ref().map_or(&query.table, |sub| &sub.table);
+    let (schema, rows) = tables.get(source).ok_or_else(|| {
+        MdqlError::QueryExecution(format!("table '{}' not found in database", source))
+    })?;
+    execute_query(query, rows, schema)
+}
+
+/// Deprecated alias for [`execute_select`].
+pub fn materialize_cte(
+    query: &SelectQuery,
+    tables: &Tables,
+) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
+    execute_select(query, tables)
+}
+
+pub type Tables = std::collections::HashMap<String, (Schema, Vec<Row>)>;
+
+pub fn query_has_subqueries(q: &SelectQuery) -> bool {
+    if let Some(ref wc) = q.where_clause {
+        if where_has_subquery(wc) { return true; }
+    }
+    if let ColumnList::Named(ref exprs) = q.columns {
+        for se in exprs {
+            match se {
+                SelectExpr::Expr { expr, .. } => {
+                    if expr_has_subquery(expr) { return true; }
+                }
+                SelectExpr::Aggregate { arg_expr: Some(e), .. } => {
+                    if expr_has_subquery(e) { return true; }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn where_has_subquery(wc: &WhereClause) -> bool {
+    match wc {
+        WhereClause::BoolOp(bop) => where_has_subquery(&bop.left) || where_has_subquery(&bop.right),
+        WhereClause::Comparison(cmp) => {
+            cmp.left_expr.as_ref().map_or(false, |e| expr_has_subquery(e))
+                || cmp.right_expr.as_ref().map_or(false, |e| expr_has_subquery(e))
+        }
+    }
+}
+
+fn expr_has_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) => true,
+        Expr::BinaryOp { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr::UnaryMinus(inner) => expr_has_subquery(inner),
+        Expr::Case { whens, else_expr } => {
+            whens.iter().any(|(c, e)| where_has_subquery(c) || expr_has_subquery(e))
+                || else_expr.as_ref().map_or(false, |e| expr_has_subquery(e))
+        }
+        _ => false,
+    }
+}
+
+pub fn materialize_subqueries(
+    query: &mut SelectQuery,
+    tables: &Tables,
+) -> crate::errors::Result<()> {
+    if let Some(ref mut wc) = query.where_clause {
+        materialize_in_where(wc, tables)?;
+    }
+    if let ColumnList::Named(ref mut exprs) = query.columns {
+        for se in exprs.iter_mut() {
+            match se {
+                SelectExpr::Expr { ref mut expr, .. } => {
+                    materialize_in_expr(expr, tables)?;
+                }
+                SelectExpr::Aggregate { ref mut arg_expr, .. } => {
+                    if let Some(ref mut e) = arg_expr {
+                        materialize_in_expr(e, tables)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn materialize_in_where(wc: &mut WhereClause, tables: &Tables) -> crate::errors::Result<()> {
+    match wc {
+        WhereClause::BoolOp(ref mut bop) => {
+            materialize_in_where(&mut bop.left, tables)?;
+            materialize_in_where(&mut bop.right, tables)?;
+        }
+        WhereClause::Comparison(ref mut cmp) => {
+            if let Some(ref mut expr) = cmp.left_expr {
+                materialize_in_expr(expr, tables)?;
+            }
+            if let Some(ref mut expr) = cmp.right_expr {
+                if let Expr::Subquery(ref sq) = expr {
+                    let (rows, _cols) = execute_select(sq, tables)?;
+                    if cmp.op == CmpOp::In {
+                        let values: Vec<SqlValue> = rows.iter()
+                            .filter_map(|r| r.values().next())
+                            .map(|v| value_to_sql_value(v))
+                            .collect();
+                        cmp.value = Some(SqlValue::List(values.clone()));
+                        cmp.right_expr = None;
+                    } else {
+                        let val = rows.first()
+                            .and_then(|r| r.values().next())
+                            .map(|v| value_to_sql_value(v))
+                            .unwrap_or(SqlValue::Null);
+                        *expr = Expr::Literal(val);
+                    }
+                } else {
+                    materialize_in_expr(expr, tables)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn materialize_in_expr(expr: &mut Expr, tables: &Tables) -> crate::errors::Result<()> {
+    match expr {
+        Expr::Subquery(ref sq) => {
+            let (rows, _cols) = execute_select(sq, tables)?;
+            let val = rows.first()
+                .and_then(|r| r.values().next())
+                .map(|v| value_to_sql_value(v))
+                .unwrap_or(SqlValue::Null);
+            *expr = Expr::Literal(val);
+        }
+        Expr::BinaryOp { ref mut left, ref mut right, .. } => {
+            materialize_in_expr(left, tables)?;
+            materialize_in_expr(right, tables)?;
+        }
+        Expr::UnaryMinus(ref mut inner) => {
+            materialize_in_expr(inner, tables)?;
+        }
+        Expr::Case { ref mut whens, ref mut else_expr } => {
+            for (ref mut cond, ref mut result) in whens.iter_mut() {
+                materialize_in_where(cond, tables)?;
+                materialize_in_expr(result, tables)?;
+            }
+            if let Some(ref mut e) = else_expr {
+                materialize_in_expr(e, tables)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn value_to_sql_value(v: &Value) -> SqlValue {
+    use Value;
+    match v {
+        Value::String(s) => SqlValue::String(s.clone()),
+        Value::Int(n) => SqlValue::Int(*n),
+        Value::Float(f) => SqlValue::Float(*f),
+        Value::Bool(b) => SqlValue::Int(if *b { 1 } else { 0 }),
+        // Dates/datetimes round-trip through their canonical ISO string, which
+        // the comparison engine coerces back to a date when matched against a
+        // date column. Without this a subquery over a date column (e.g.
+        // `WHERE modified IN (SELECT MAX(modified) ...)`) collapsed to NULL.
+        Value::Date(_) | Value::DateTime(_) => SqlValue::String(v.to_display_string()),
+        Value::Null | Value::List(_) | Value::Dict(_) => SqlValue::Null,
+    }
 }
 
 #[allow(dead_code)]
@@ -37,7 +234,7 @@ pub(crate) fn execute_query_indexed(
         HashMap::new()
     };
 
-    execute_with_fts(query, rows, index, &fts_results)
+    execute_with_fts(query, rows, index, &fts_results, Some(schema))
 }
 
 #[allow(dead_code)]
@@ -82,22 +279,54 @@ fn collect_fts_results_inner(
 
 type FtsResults = HashMap<(String, String), std::collections::HashSet<String>>;
 
+/// Column order for `SELECT *`.
+///
+/// A `Row` is a `HashMap`, whose iteration order is seeded per map, so reading
+/// the columns off the rows gave a different order on every run — visible in
+/// `--format csv`, where a consumer reading by position got different columns
+/// each time. Order by the schema instead: the primary key, the frontmatter
+/// and sections as the schema declares them, then whatever else the rows carry
+/// (unknown frontmatter, `h1`, `_modified_externally`) sorted, so the answer
+/// is the same twice running even with no schema to hand.
+fn star_columns(rows: &[Row], schema: Option<&Schema>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(schema) = schema {
+        let declared = std::iter::once(schema.primary_key.as_str())
+            .chain(schema.frontmatter.keys().map(String::as_str))
+            .chain(schema.sections.keys().map(String::as_str));
+        for name in declared {
+            if seen.contains(name) {
+                continue;
+            }
+            if rows.iter().any(|r| r.contains_key(name)) {
+                seen.insert(name.to_string());
+                out.push(name.to_string());
+            }
+        }
+    }
+
+    let mut rest: Vec<String> = rows
+        .iter()
+        .flat_map(|r| r.keys())
+        .filter(|k| !seen.contains(*k))
+        .cloned()
+        .collect();
+    rest.sort();
+    rest.dedup();
+    out.extend(rest);
+    out
+}
+
 fn execute_with_fts(
     query: &SelectQuery,
     rows: &[Row],
     index: Option<&crate::index::TableIndex>,
     fts: &FtsResults,
+    schema: Option<&Schema>,
 ) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
-    // Determine available columns
-    let mut all_columns: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for r in rows {
-        for k in r.keys() {
-            if seen.insert(k.clone()) {
-                all_columns.push(k.clone());
-            }
-        }
-    }
+    let all_columns = star_columns(rows, schema);
 
     // Check if query has aggregates
     let has_aggregates = match &query.columns {
@@ -692,8 +921,17 @@ pub(crate) fn execute_inner(
     rows: &[Row],
     index: Option<&crate::index::TableIndex>,
 ) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
+    execute_inner_with_schema(query, rows, index, None)
+}
+
+pub(crate) fn execute_inner_with_schema(
+    query: &SelectQuery,
+    rows: &[Row],
+    index: Option<&crate::index::TableIndex>,
+    schema: Option<&Schema>,
+) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
     let empty_fts = HashMap::new();
-    execute_with_fts(query, rows, index, &empty_fts)
+    execute_with_fts(query, rows, index, &empty_fts, schema)
 }
 
 pub fn evaluate(clause: &WhereClause, row: &Row) -> bool {

@@ -314,13 +314,21 @@ fn cmd_validate(target: &std::path::Path, quiet: bool) -> Result<(), MdqlError> 
                 }
             }
 
+            if !report.view_errors.is_empty() {
+                eprintln!("\nView errors:");
+                for err in &report.view_errors {
+                    eprintln!("  {}", err);
+                }
+            }
+
             if report.is_valid() {
                 println!("\nAll valid");
             } else {
                 eprintln!(
-                    "\n{} schema error(s), {} FK violation(s)",
+                    "\n{} schema error(s), {} FK violation(s), {} view error(s)",
                     schema_errors.len(),
-                    report.fk_errors.len()
+                    report.fk_errors.len(),
+                    report.view_errors.len()
                 );
             }
         }
@@ -433,15 +441,20 @@ fn cmd_validate_file(file: &std::path::Path, quiet: bool) -> Result<(), MdqlErro
     Ok(())
 }
 
+/// Warn about the database-level problems a query cannot see for itself: a
+/// broken foreign key, and a view that failed to materialize. A broken view
+/// otherwise reads as `table '<name>' not found in database`, which sends you
+/// looking for a missing table instead of a broken definition.
 fn print_fk_warnings(errors: &[mdql_core::errors::ValidationError]) {
-    let fk_errors: Vec<_> = errors
-        .iter()
-        .filter(|e| e.error_type == ValidationErrorKind::FkViolation || e.error_type == ValidationErrorKind::FkMissingTable)
-        .collect();
-    if !fk_errors.is_empty() {
-        for err in &fk_errors {
-            eprintln!("Warning: {}", err);
-        }
+    for err in errors.iter().filter(|e| {
+        matches!(
+            e.error_type,
+            ValidationErrorKind::FkViolation
+                | ValidationErrorKind::FkMissingTable
+                | ValidationErrorKind::ViewError
+        )
+    }) {
+        eprintln!("Warning: {}", err);
     }
 }
 

@@ -237,11 +237,25 @@ mdql query examples/ "CREATE VIEW positions AS SELECT token, SUM(CASE WHEN side 
 
 Views require a database directory (not a single table folder). They are stored in the `views:` section of the database-level `_mdql.md` and re-executed dynamically on each query — no cached data on disk.
 
+A view runs the same query engine a direct query does, so subqueries, joins, `GROUP BY`, `HAVING` and window functions behave identically inside a view and outside one.
+
+A view may read another view. Definitions are resolved in dependency order, not in the order they sit in `_mdql.md`, so a view can name one that is declared after it.
+
 ### Restrictions
 
 - **Read-only.** `INSERT INTO`, `UPDATE`, and `DELETE FROM` a view return a clear error.
-- **No view-to-view references.** A view query cannot reference another view.
+- **No cycles.** Two views that read each other cannot be built; both are reported as view errors.
 - **Name conflicts.** A view cannot have the same name as a physical table.
+
+A view that cannot be built — an unknown table, a cycle, a name clash — is reported by `mdql validate` under **View errors** and warned about on every query against the database. It is not silently dropped.
+
+```
+$ mdql validate examples/
+View errors:
+  _mdql.md: View 'stale': Query execution error: table 'removed' not found in database
+
+0 schema error(s), 0 FK violation(s), 1 view error(s)
+```
 
 ### Python API
 
@@ -298,7 +312,9 @@ CTEs require a database directory. A CTE can shadow a physical table name — th
 
 ## Subqueries
 
-Subqueries work in WHERE clauses (both IN and scalar comparisons), SELECT expressions, and FROM position (derived tables).
+Subqueries work in WHERE clauses (both IN and scalar comparisons), SELECT expressions, and FROM position (derived tables). They nest, and they resolve the same way inside a view or a CTE as in a direct query.
+
+Not supported: subqueries in JOIN position (`JOIN (SELECT …) d`), and `EXISTS` / `NOT EXISTS`. Both are parse errors, so a `CREATE VIEW` using one fails at creation rather than producing an empty view.
 
 ```bash
 # WHERE IN subquery — filter rows based on another query's results
@@ -624,6 +640,18 @@ mdql query examples/strategies/ \
 ```
 
 Supported WHERE operators: `=`, `!=`, `<`, `>`, `<=`, `>=`, `LIKE`, `IN`, `IS NULL`, `IS NOT NULL`, `AND`, `OR`
+
+### Column order
+
+`SELECT *` returns columns in schema order: the primary key, then the frontmatter
+fields, then the sections, as the table's `_mdql.md` declares them. Anything a row
+carries that the schema does not name — unknown frontmatter, `h1`,
+`_modified_externally` — follows, sorted. On a view the order is the one the view's
+own SELECT list gives.
+
+The order is the same on every run, which matters for `--format csv`: a consumer
+reading by column position gets the same columns each time.
+
 
 ### Transpose
 

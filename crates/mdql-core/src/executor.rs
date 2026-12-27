@@ -8,9 +8,10 @@ use crate::database::{ViewDef, is_database_dir, load_database_config, save_datab
 use crate::errors::{MdqlError, ValidationError};
 use crate::model::Row;
 use crate::query_ast::*;
-use crate::query_engine::{execute_join_query, execute_query};
+use crate::query_engine::execute_select;
 use crate::query_parser::{Statement, parse_query};
-use crate::schema::Schema;
+
+pub use crate::query_engine::{materialize_cte, materialize_subqueries, query_has_subqueries};
 
 #[derive(Debug)]
 pub enum QueryResult {
@@ -60,40 +61,16 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
                 let (_config, mut tables, errors) = crate::loader::load_database(path)?;
 
                 for cte in &q.ctes {
-                    let (rows, cols) = materialize_cte(&cte.query, &tables)?;
+                    let (rows, cols) = execute_select(&cte.query, &tables)?;
                     let schema = crate::loader::build_view_schema(&cte.name, &cols, &rows);
                     tables.insert(cte.name.clone(), (schema, rows));
                 }
 
-                let mut q = q.clone();
-                if has_subqueries {
-                    materialize_subqueries(&mut q, &tables)?;
-                }
-
-                let (rows, cols) = if let Some(ref sub) = q.subquery {
-                    let source_table = &sub.table;
-                    let (schema, table_rows) = tables.get(source_table).ok_or_else(|| {
-                        MdqlError::QueryExecution(format!(
-                            "table '{}' not found in database",
-                            source_table
-                        ))
-                    })?;
-                    execute_query(&q, table_rows, schema)?
-                } else if !q.joins.is_empty() {
-                    execute_join_query(&q, &tables)?
-                } else {
-                    let (schema, rows) = tables.get(&q.table).ok_or_else(|| {
-                        MdqlError::QueryExecution(format!(
-                            "table '{}' not found in database",
-                            q.table
-                        ))
-                    })?;
-                    execute_query(&q, rows, schema)?
-                };
+                let (rows, cols) = execute_select(q, &tables)?;
                 Ok((QueryResult::Rows { rows, columns: cols }, errors))
             } else {
                 let (schema, rows, errors) = crate::loader::load_table(path)?;
-                let (rows, cols) = execute_query(q, &rows, &schema)?;
+                let (rows, cols) = crate::query_engine::execute_query(q, &rows, &schema)?;
                 Ok((QueryResult::Rows { rows, columns: cols }, errors))
             }
         }
@@ -252,179 +229,6 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
             let msg = table.execute_sql(sql)?;
             Ok((QueryResult::Message(msg), vec![]))
         }
-    }
-}
-
-pub fn materialize_cte(
-    query: &crate::query_ast::SelectQuery,
-    tables: &std::collections::HashMap<String, (crate::schema::Schema, Vec<Row>)>,
-) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
-    if let Some(ref sub) = query.subquery {
-        let (_, sub_rows) = tables.get(&sub.table).ok_or_else(|| {
-            MdqlError::QueryExecution(format!("table '{}' not found in database", sub.table))
-        })?;
-        let (sub_rows, _) = execute_query(sub, sub_rows, &tables.get(&sub.table).unwrap().0)?;
-        execute_query(query, &sub_rows, &tables.get(&sub.table).unwrap().0)
-    } else if !query.joins.is_empty() {
-        execute_join_query(query, tables)
-    } else {
-        let (schema, rows) = tables.get(&query.table).ok_or_else(|| {
-            MdqlError::QueryExecution(format!("table '{}' not found in database", query.table))
-        })?;
-        execute_query(query, rows, schema)
-    }
-}
-
-type Tables = std::collections::HashMap<String, (Schema, Vec<Row>)>;
-
-fn query_has_subqueries(q: &SelectQuery) -> bool {
-    if let Some(ref wc) = q.where_clause {
-        if where_has_subquery(wc) { return true; }
-    }
-    if let ColumnList::Named(ref exprs) = q.columns {
-        for se in exprs {
-            match se {
-                SelectExpr::Expr { expr, .. } => {
-                    if expr_has_subquery(expr) { return true; }
-                }
-                SelectExpr::Aggregate { arg_expr: Some(e), .. } => {
-                    if expr_has_subquery(e) { return true; }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-fn where_has_subquery(wc: &WhereClause) -> bool {
-    match wc {
-        WhereClause::BoolOp(bop) => where_has_subquery(&bop.left) || where_has_subquery(&bop.right),
-        WhereClause::Comparison(cmp) => {
-            cmp.left_expr.as_ref().map_or(false, |e| expr_has_subquery(e))
-                || cmp.right_expr.as_ref().map_or(false, |e| expr_has_subquery(e))
-        }
-    }
-}
-
-fn expr_has_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery(_) => true,
-        Expr::BinaryOp { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
-        Expr::UnaryMinus(inner) => expr_has_subquery(inner),
-        Expr::Case { whens, else_expr } => {
-            whens.iter().any(|(c, e)| where_has_subquery(c) || expr_has_subquery(e))
-                || else_expr.as_ref().map_or(false, |e| expr_has_subquery(e))
-        }
-        _ => false,
-    }
-}
-
-pub fn materialize_subqueries(
-    query: &mut SelectQuery,
-    tables: &Tables,
-) -> crate::errors::Result<()> {
-    if let Some(ref mut wc) = query.where_clause {
-        materialize_in_where(wc, tables)?;
-    }
-    if let ColumnList::Named(ref mut exprs) = query.columns {
-        for se in exprs.iter_mut() {
-            match se {
-                SelectExpr::Expr { ref mut expr, .. } => {
-                    materialize_in_expr(expr, tables)?;
-                }
-                SelectExpr::Aggregate { ref mut arg_expr, .. } => {
-                    if let Some(ref mut e) = arg_expr {
-                        materialize_in_expr(e, tables)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn materialize_in_where(wc: &mut WhereClause, tables: &Tables) -> crate::errors::Result<()> {
-    match wc {
-        WhereClause::BoolOp(ref mut bop) => {
-            materialize_in_where(&mut bop.left, tables)?;
-            materialize_in_where(&mut bop.right, tables)?;
-        }
-        WhereClause::Comparison(ref mut cmp) => {
-            if let Some(ref mut expr) = cmp.left_expr {
-                materialize_in_expr(expr, tables)?;
-            }
-            if let Some(ref mut expr) = cmp.right_expr {
-                if let Expr::Subquery(ref sq) = expr {
-                    let (rows, _cols) = materialize_cte(sq, tables)?;
-                    if cmp.op == CmpOp::In {
-                        let values: Vec<SqlValue> = rows.iter()
-                            .filter_map(|r| r.values().next())
-                            .map(|v| value_to_sql_value(v))
-                            .collect();
-                        cmp.value = Some(SqlValue::List(values.clone()));
-                        cmp.right_expr = None;
-                    } else {
-                        let val = rows.first()
-                            .and_then(|r| r.values().next())
-                            .map(|v| value_to_sql_value(v))
-                            .unwrap_or(SqlValue::Null);
-                        *expr = Expr::Literal(val);
-                    }
-                } else {
-                    materialize_in_expr(expr, tables)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn materialize_in_expr(expr: &mut Expr, tables: &Tables) -> crate::errors::Result<()> {
-    match expr {
-        Expr::Subquery(ref sq) => {
-            let (rows, _cols) = materialize_cte(sq, tables)?;
-            let val = rows.first()
-                .and_then(|r| r.values().next())
-                .map(|v| value_to_sql_value(v))
-                .unwrap_or(SqlValue::Null);
-            *expr = Expr::Literal(val);
-        }
-        Expr::BinaryOp { ref mut left, ref mut right, .. } => {
-            materialize_in_expr(left, tables)?;
-            materialize_in_expr(right, tables)?;
-        }
-        Expr::UnaryMinus(ref mut inner) => {
-            materialize_in_expr(inner, tables)?;
-        }
-        Expr::Case { ref mut whens, ref mut else_expr } => {
-            for (ref mut cond, ref mut result) in whens.iter_mut() {
-                materialize_in_where(cond, tables)?;
-                materialize_in_expr(result, tables)?;
-            }
-            if let Some(ref mut e) = else_expr {
-                materialize_in_expr(e, tables)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn value_to_sql_value(v: &crate::model::Value) -> SqlValue {
-    use crate::model::Value;
-    match v {
-        Value::String(s) => SqlValue::String(s.clone()),
-        Value::Int(n) => SqlValue::Int(*n),
-        Value::Float(f) => SqlValue::Float(*f),
-        Value::Bool(b) => SqlValue::Int(if *b { 1 } else { 0 }),
-        // Dates/datetimes round-trip through their canonical ISO string, which
-        // the comparison engine coerces back to a date when matched against a
-        // date column. Without this a subquery over a date column (e.g.
-        // `WHERE modified IN (SELECT MAX(modified) ...)`) collapsed to NULL.
-        Value::Date(_) | Value::DateTime(_) => SqlValue::String(v.to_display_string()),
-        Value::Null | Value::List(_) | Value::Dict(_) => SqlValue::Null,
     }
 }
 
