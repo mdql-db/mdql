@@ -233,7 +233,7 @@ pub fn materialize_views(
         let mut still_pending = Vec::with_capacity(pending.len());
 
         for view_def in pending {
-            match materialize_view(view_def, tables) {
+            match materialize_view(view_def, tables, &db_config.foreign_keys) {
                 Ok((schema, rows)) => {
                     tables.insert(view_def.name.clone(), (schema, rows));
                     progressed = true;
@@ -268,6 +268,7 @@ pub fn materialize_views(
 pub fn materialize_view(
     view_def: &crate::database::ViewDef,
     tables: &HashMap<String, (Schema, Vec<crate::model::Row>)>,
+    foreign_keys: &[crate::database::ForeignKey],
 ) -> crate::errors::Result<(Schema, Vec<crate::model::Row>)> {
     use crate::query_parser::{Statement, parse_query};
 
@@ -281,7 +282,7 @@ pub fn materialize_view(
         }
     };
 
-    let (rows, columns) = crate::query_engine::execute_select(&select, tables)?;
+    let (rows, columns) = crate::query_engine::execute_select(&select, tables, foreign_keys)?;
 
     let schema = build_view_schema(&view_def.name, &columns, &rows);
     Ok((schema, rows))

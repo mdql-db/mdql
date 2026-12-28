@@ -302,8 +302,12 @@ impl Parser {
                     join_alias = Some(self.advance().value);
                 }
             }
-            self.expect("keyword", Some("ON"))?;
-            let condition = self.parse_or_expr()?;
+            // No ON: the declared foreign key supplies the condition.
+            let condition = if self.match_keyword("ON") {
+                Some(self.parse_or_expr()?)
+            } else {
+                None
+            };
             joins.push(JoinClause {
                 join_type: jt,
                 table: join_table,
@@ -1264,6 +1268,26 @@ impl Parser {
     }
 }
 
+/// Parse a bare predicate, as a WHERE or ON clause body.
+///
+/// Lets a generated join condition be built by the same code that parses a
+/// hand-written one, rather than by assembling AST nodes by hand.
+pub fn parse_predicate(sql: &str) -> crate::errors::Result<WhereClause> {
+    let tokens = tokenize(sql);
+    if tokens.is_empty() {
+        return Err(MdqlError::QueryParse("Empty predicate".into()));
+    }
+    let mut parser = Parser::new(tokens);
+    let clause = parser.parse_or_expr()?;
+    if parser.peek().is_some() {
+        return Err(MdqlError::QueryParse(format!(
+            "Unexpected trailing input in predicate: '{}'",
+            sql
+        )));
+    }
+    Ok(clause)
+}
+
 pub fn parse_query(sql: &str) -> crate::errors::Result<Statement> {
     let tokens = tokenize(sql);
     if tokens.is_empty() {
@@ -1603,10 +1627,10 @@ mod tests {
             assert_eq!(q.joins.len(), 2);
             assert_eq!(q.joins[0].table, "backtests");
             assert_eq!(q.joins[0].alias, Some("b".into()));
-            assert_eq!(where_clause_to_sql(&q.joins[0].condition), "b.strategy = s.path");
+            assert_eq!(where_clause_to_sql(q.joins[0].condition.as_ref().unwrap()), "b.strategy = s.path");
             assert_eq!(q.joins[1].table, "critiques");
             assert_eq!(q.joins[1].alias, Some("c".into()));
-            assert_eq!(where_clause_to_sql(&q.joins[1].condition), "c.strategy = s.path");
+            assert_eq!(where_clause_to_sql(q.joins[1].condition.as_ref().unwrap()), "c.strategy = s.path");
         } else {
             panic!("Expected Select");
         }
@@ -1651,7 +1675,7 @@ mod tests {
         if let Statement::Select(q) = stmt {
             assert_eq!(q.joins.len(), 1);
             assert_eq!(q.joins[0].join_type, JoinType::Left);
-            let sql = where_clause_to_sql(&q.joins[0].condition);
+            let sql = where_clause_to_sql(q.joins[0].condition.as_ref().unwrap());
             assert!(sql.contains("b.strategy = s.path"));
             assert!(sql.contains("AND"));
             assert!(sql.contains("b.mode = 'PAPER'"));
@@ -1667,7 +1691,7 @@ mod tests {
         )
         .unwrap();
         if let Statement::Select(q) = stmt {
-            let sql = where_clause_to_sql(&q.joins[0].condition);
+            let sql = where_clause_to_sql(q.joins[0].condition.as_ref().unwrap());
             assert!(sql.contains("OR"));
         } else {
             panic!("Expected Select");
@@ -1683,7 +1707,7 @@ mod tests {
         if let Statement::Select(q) = stmt {
             assert_eq!(q.joins.len(), 1);
             assert!(q.where_clause.is_some());
-            let join_sql = where_clause_to_sql(&q.joins[0].condition);
+            let join_sql = where_clause_to_sql(q.joins[0].condition.as_ref().unwrap());
             assert!(join_sql.contains("AND"));
         } else {
             panic!("Expected Select");

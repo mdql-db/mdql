@@ -8,6 +8,113 @@ use crate::query_ast::*;
 use crate::query_engine::evaluate;
 use crate::schema::Schema;
 
+
+/// Fill in the ON clause of every JOIN written without one, from the database's
+/// declared foreign keys.
+///
+/// `foreign_keys` in the database `_mdql.md` described the shape of the data
+/// and nothing else: the query engine never read it, so you hand-wrote
+/// `ON activities.goal = goals.path` for a join the database already declares.
+/// `FROM activities JOIN goals` now means "join them the way the schema says
+/// they join".
+///
+/// A foreign key counts if it connects the joined table to anything already in
+/// scope — the FROM table or an earlier join — in either direction. Nothing
+/// connects them, or more than one key does, and the query is rejected rather
+/// than guessed at.
+pub fn resolve_fk_joins(
+    query: &mut SelectQuery,
+    foreign_keys: &[crate::database::ForeignKey],
+) -> crate::errors::Result<()> {
+    if query.joins.iter().all(|j| j.condition.is_some()) {
+        return Ok(());
+    }
+
+    // Query name (alias, else table name) -> real table name, in scope order.
+    let mut in_scope: Vec<(String, String)> = vec![(
+        query
+            .table_alias
+            .clone()
+            .unwrap_or_else(|| query.table.clone()),
+        query.table.clone(),
+    )];
+
+    for i in 0..query.joins.len() {
+        let right_table = query.joins[i].table.clone();
+        let right_name = query.joins[i]
+            .alias
+            .clone()
+            .unwrap_or_else(|| right_table.clone());
+
+        if query.joins[i].condition.is_none() {
+            let mut matches: Vec<(String, String)> = Vec::new();
+            let mut described: Vec<String> = Vec::new();
+
+            for (left_name, left_table) in &in_scope {
+                for fk in foreign_keys {
+                    // right references left, or left references right.
+                    let pair = if fk.from_table == right_table && fk.to_table == *left_table {
+                        Some((
+                            format!("{}.{}", right_name, fk.from_column),
+                            format!("{}.{}", left_name, fk.to_column),
+                        ))
+                    } else if fk.from_table == *left_table && fk.to_table == right_table {
+                        Some((
+                            format!("{}.{}", left_name, fk.from_column),
+                            format!("{}.{}", right_name, fk.to_column),
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if let Some(pair) = pair {
+                        described.push(format!(
+                            "{}.{} -> {}.{}",
+                            fk.from_table, fk.from_column, fk.to_table, fk.to_column
+                        ));
+                        matches.push(pair);
+                    }
+                }
+            }
+
+            matches.dedup();
+            described.dedup();
+
+            let (left_col, right_col) = match matches.len() {
+                1 => matches.pop().unwrap(),
+                0 => {
+                    let names: Vec<&str> =
+                        in_scope.iter().map(|(n, _)| n.as_str()).collect();
+                    return Err(MdqlError::QueryExecution(format!(
+                        "JOIN {} has no ON clause and no foreign key connects it to {} — \
+                         declare one in _mdql.md or write the ON clause",
+                        right_name,
+                        names.join(", ")
+                    )));
+                }
+                _ => {
+                    return Err(MdqlError::QueryExecution(format!(
+                        "JOIN {} has no ON clause and {} foreign keys could apply ({}) — \
+                         write the ON clause to say which",
+                        right_name,
+                        described.len(),
+                        described.join(", ")
+                    )));
+                }
+            };
+
+            query.joins[i].condition = Some(crate::query_parser::parse_predicate(&format!(
+                "`{}` = `{}`",
+                left_col, right_col
+            ))?);
+        }
+
+        in_scope.push((right_name, right_table));
+    }
+
+    Ok(())
+}
+
 pub fn execute_join_query(
     query: &SelectQuery,
     tables: &HashMap<String, (Schema, Vec<Row>)>,
@@ -55,7 +162,13 @@ pub fn execute_join_query(
                 for (k, v) in rr {
                     merged.insert(format!("{}.{}", right_alias, k), v.clone());
                 }
-                if evaluate(&join.condition, &merged) {
+                let condition = join.condition.as_ref().ok_or_else(|| {
+                    MdqlError::QueryExecution(format!(
+                        "JOIN {} has no ON clause and no foreign key was resolved for it",
+                        right_name
+                    ))
+                })?;
+                if evaluate(condition, &merged) {
                     next_rows.push(merged);
                     matched = true;
                 }

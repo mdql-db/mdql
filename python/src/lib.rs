@@ -515,7 +515,13 @@ fn select_query_to_py(py: Python<'_>, q: &qp::SelectQuery) -> PyResult<PyObject>
         },
         table: j.table.clone(),
         alias: j.alias.clone(),
-        condition_sql: qp::where_clause_to_sql(&j.condition),
+        // Empty when the query wrote no ON clause: the foreign key supplies
+        // the condition at execution time, after parsing.
+        condition_sql: j
+            .condition
+            .as_ref()
+            .map(qp::where_clause_to_sql)
+            .unwrap_or_default(),
     }).collect();
 
     let py_q = Py::new(py, PyQuery {
@@ -791,35 +797,27 @@ impl PyDatabase {
             _ => return Err(PyValueError::new_err("Only SELECT queries supported")),
         };
 
-        let (_config, mut tables, _errors) =
+        let (config, mut tables, _errors) =
             mdql_core::loader::load_database(&self.inner.path)
                 .map_err(mdql_to_py_err)?;
 
+        // One entry point, the same the CLI and views use. This used to
+        // reimplement the dispatch, so a fix to the engine reached the CLI and
+        // not the Python API.
         for cte in &select.ctes {
-            let (cte_rows, cte_cols) = mdql_core::executor::materialize_cte(&cte.query, &tables)
-                .map_err(mdql_to_py_err)?;
+            let (cte_rows, cte_cols) = mdql_core::query_engine::execute_select(
+                &cte.query,
+                &tables,
+                &config.foreign_keys,
+            )
+            .map_err(mdql_to_py_err)?;
             let schema = mdql_core::loader::build_view_schema(&cte.name, &cte_cols, &cte_rows);
             tables.insert(cte.name.clone(), (schema, cte_rows));
         }
 
-        let mut select = select;
-        mdql_core::executor::materialize_subqueries(&mut select, &tables)
-            .map_err(mdql_to_py_err)?;
-
-        let (result_rows, columns) = if let Some(ref sub) = select.subquery {
-            let (schema, table_rows) = tables
-                .get(&sub.table)
-                .ok_or_else(|| PyValueError::new_err(format!("Table '{}' not found", sub.table)))?;
-            mdql_core::query_engine::execute_query(&select, table_rows, schema)
-        } else if !select.joins.is_empty() {
-            mdql_core::query_engine::execute_join_query(&select, &tables)
-        } else {
-            let (schema, rows) = tables
-                .get(&select.table)
-                .ok_or_else(|| PyValueError::new_err(format!("Table '{}' not found", select.table)))?;
-            mdql_core::query_engine::execute_query(&select, rows, schema)
-        }
-        .map_err(mdql_to_py_err)?;
+        let (result_rows, columns) =
+            mdql_core::query_engine::execute_select(&select, &tables, &config.foreign_keys)
+                .map_err(mdql_to_py_err)?;
 
         let py_rows = PyList::new(
             py,

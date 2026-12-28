@@ -35,6 +35,7 @@ pub fn execute_query(
 pub fn execute_select(
     query: &SelectQuery,
     tables: &Tables,
+    foreign_keys: &[crate::database::ForeignKey],
 ) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
     let mut query = if query_has_subqueries(query) {
         let mut q = query.clone();
@@ -46,6 +47,7 @@ pub fn execute_select(
     let query = query.to_mut();
 
     if !query.joins.is_empty() {
+        crate::query_join::resolve_fk_joins(query, foreign_keys)?;
         return execute_join_query(query, tables);
     }
 
@@ -58,12 +60,12 @@ pub fn execute_select(
     execute_query(query, rows, schema)
 }
 
-/// Deprecated alias for [`execute_select`].
+/// Deprecated alias for [`execute_select`], without foreign keys.
 pub fn materialize_cte(
     query: &SelectQuery,
     tables: &Tables,
 ) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
-    execute_select(query, tables)
+    execute_select(query, tables, &[])
 }
 
 pub type Tables = std::collections::HashMap<String, (Schema, Vec<Row>)>;
@@ -148,7 +150,7 @@ fn materialize_in_where(wc: &mut WhereClause, tables: &Tables) -> crate::errors:
             }
             if let Some(ref mut expr) = cmp.right_expr {
                 if let Expr::Subquery(ref sq) = expr {
-                    let (rows, _cols) = execute_select(sq, tables)?;
+                    let (rows, _cols) = execute_select(sq, tables, &[])?;
                     if cmp.op == CmpOp::In {
                         let values: Vec<SqlValue> = rows.iter()
                             .filter_map(|r| r.values().next())
@@ -175,7 +177,7 @@ fn materialize_in_where(wc: &mut WhereClause, tables: &Tables) -> crate::errors:
 fn materialize_in_expr(expr: &mut Expr, tables: &Tables) -> crate::errors::Result<()> {
     match expr {
         Expr::Subquery(ref sq) => {
-            let (rows, _cols) = execute_select(sq, tables)?;
+            let (rows, _cols) = execute_select(sq, tables, &[])?;
             let val = rows.first()
                 .and_then(|r| r.values().next())
                 .map(|v| value_to_sql_value(v))

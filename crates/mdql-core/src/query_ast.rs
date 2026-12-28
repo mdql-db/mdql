@@ -195,7 +195,9 @@ pub struct JoinClause {
     pub join_type: JoinType,
     pub table: String,
     pub alias: Option<String>,
-    pub condition: WhereClause,
+    /// `None` when the query wrote no ON clause, which asks the database's
+    /// declared foreign keys for the condition. Filled in before execution.
+    pub condition: Option<WhereClause>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

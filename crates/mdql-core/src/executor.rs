@@ -60,13 +60,19 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
             if needs_db {
                 let (_config, mut tables, errors) = crate::loader::load_database(path)?;
 
+                let foreign_keys: Vec<crate::database::ForeignKey> = if is_db {
+                    load_database_config(path)?.foreign_keys
+                } else {
+                    Vec::new()
+                };
+
                 for cte in &q.ctes {
-                    let (rows, cols) = execute_select(&cte.query, &tables)?;
+                    let (rows, cols) = execute_select(&cte.query, &tables, &foreign_keys)?;
                     let schema = crate::loader::build_view_schema(&cte.name, &cols, &rows);
                     tables.insert(cte.name.clone(), (schema, rows));
                 }
 
-                let (rows, cols) = execute_select(q, &tables)?;
+                let (rows, cols) = execute_select(q, &tables, &foreign_keys)?;
                 Ok((QueryResult::Rows { rows, columns: cols }, errors))
             } else {
                 let (schema, rows, errors) = crate::loader::load_table(path)?;
@@ -105,12 +111,16 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
             };
 
             let test_result = crate::loader::load_database(path);
-            if let Ok((_cfg, test_tables, _errs)) = test_result {
+            if let Ok((test_cfg, test_tables, _errs)) = test_result {
                 let test_view = ViewDef {
                     name: view_def.name.clone(),
                     query: view_def.query.clone(),
                 };
-                if let Err(e) = super::loader::materialize_view(&test_view, &test_tables) {
+                if let Err(e) = super::loader::materialize_view(
+                    &test_view,
+                    &test_tables,
+                    &test_cfg.foreign_keys,
+                ) {
                     return Err(MdqlError::QueryExecution(format!(
                         "View query failed validation: {}",
                         e

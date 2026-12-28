@@ -193,3 +193,64 @@ def test_empty_result_csv_is_a_bare_header(db):
 def test_empty_result_table_still_says_no_results(db):
     out = _cli(db.path, "SELECT title FROM goals WHERE status = 'NOPE'")
     assert "No results." in out
+
+
+# --- JOIN with no ON, from the declared foreign key ------------------------
+
+
+def test_join_without_on_matches_the_explicit_form(db):
+    explicit, cols_a = db.query(
+        "SELECT g.title, a.minutes FROM goals g "
+        "JOIN activities a ON a.goal = g.path ORDER BY a.minutes"
+    )
+    implied, cols_b = db.query(
+        "SELECT g.title, a.minutes FROM goals g JOIN activities a ORDER BY a.minutes"
+    )
+    assert cols_a == cols_b
+    assert implied == explicit
+    assert len(implied) == 5
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT a.title, g.status FROM activities a JOIN goals g",
+        "SELECT g.status, a.title FROM goals g JOIN activities a",
+        "SELECT goals.title, activities.minutes FROM goals JOIN activities",
+    ],
+)
+def test_join_without_on_either_direction_and_unaliased(db, sql):
+    rows, _ = db.query(sql)
+    assert len(rows) == 5
+
+
+def test_join_without_on_inside_a_view(db):
+    db.execute(
+        "CREATE VIEW effort AS SELECT g.title AS goal, SUM(a.minutes) AS mins "
+        "FROM goals g JOIN activities a GROUP BY g.title"
+    )
+    rows, _ = db.query("SELECT * FROM effort")
+    assert len(rows) == 3
+    assert all(r["mins"] is not None for r in rows)
+
+
+def test_join_without_on_and_no_foreign_key_is_rejected(tmp_path, db):
+    (db.path / "_mdql.md").write_text("---\ntype: database\nname: strict\n---\n\n# strict\n")
+    plain = Database(db.path)
+    with pytest.raises(MdqlError, match="no foreign key connects"):
+        plain.query("SELECT g.title FROM goals g JOIN activities a")
+    # The explicit ON is still accepted.
+    rows, _ = plain.query(
+        "SELECT g.title FROM goals g JOIN activities a ON a.goal = g.path"
+    )
+    assert len(rows) == 5
+
+
+def test_join_without_on_and_several_candidates_is_rejected(db):
+    (db.path / "_mdql.md").write_text(
+        "---\ntype: database\nname: strict\n\nforeign_keys:\n"
+        "  - from: activities.goal\n    to: goals.path\n"
+        "  - from: activities.title\n    to: goals.title\n---\n\n# strict\n"
+    )
+    with pytest.raises(MdqlError, match="foreign keys could apply"):
+        Database(db.path).query("SELECT g.title FROM goals g JOIN activities a")

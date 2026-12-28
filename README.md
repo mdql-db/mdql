@@ -215,6 +215,35 @@ The count is files on disk; an invalid file is still counted, so the summary lin
 
 NULL FK values are not violations — a backtest with no strategy set is valid.
 
+### Joining on a declared foreign key
+
+A `JOIN` written without an `ON` clause takes its condition from the declared
+foreign key, so you do not hand-write a join the database already describes:
+
+```bash
+# These two are the same query
+mdql query examples/ "SELECT s.title, b.sharpe FROM strategies s JOIN backtests b"
+mdql query examples/ "SELECT s.title, b.sharpe FROM strategies s JOIN backtests b ON b.strategy = s.path"
+```
+
+Either table may be the one in `FROM`; the key is followed in whichever
+direction it is declared. Without an alias the table name qualifies the
+columns: `FROM strategies JOIN backtests` gives `strategies.title`.
+
+A key counts if it connects the joined table to anything already in scope — the
+`FROM` table or an earlier join. If nothing connects them, or more than one key
+could, the query is rejected rather than guessed at:
+
+```
+$ mdql query examples/ "SELECT s.title FROM strategies s JOIN orders o"
+Error: Query execution error: JOIN o has no ON clause and no foreign key
+connects it to s — declare one in _mdql.md or write the ON clause
+```
+
+Writing the `ON` clause always works and always wins. A declared key does not
+restrict what you may join on: joining to a non-key column is a normal thing to
+do and draws no complaint.
+
 ## Views
 
 Views are named queries that act as virtual tables. Define them with standard SQL, query them like any other table.
