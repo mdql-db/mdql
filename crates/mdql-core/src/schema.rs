@@ -83,19 +83,28 @@ pub struct Schema {
     pub rules: Rules,
 }
 
+/// Columns every row carries whatever the schema declares: the loader adds
+/// them, so they are queryable in every table.
+///
+/// `metadata_keys()` used to spell its own copy of this list, with the
+/// timestamps written out by hand where [`crate::stamp::TIMESTAMP_FIELDS`]
+/// already held them.
+pub fn implicit_columns() -> impl Iterator<Item = &'static str> {
+    ["path", "h1", "_modified_externally"]
+        .into_iter()
+        .chain(crate::stamp::TIMESTAMP_FIELDS.iter().copied())
+}
+
 impl Schema {
-    /// All non-section keys that appear in rows.
-    pub fn metadata_keys(&self) -> std::collections::HashSet<String> {
-        let mut keys: std::collections::HashSet<String> = self
-            .frontmatter
-            .keys()
-            .cloned()
-            .collect();
-        keys.insert("path".to_string());
-        keys.insert("h1".to_string());
-        keys.insert("created".to_string());
-        keys.insert("modified".to_string());
-        keys
+    /// Every column the schema declares, in declaration order: the primary key,
+    /// then frontmatter fields, then sections.
+    ///
+    /// This order is what `SELECT *` presents and what the validator reads, so
+    /// it has one definition rather than one per caller.
+    pub fn declared_columns(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.primary_key.as_str())
+            .chain(self.frontmatter.keys().map(String::as_str))
+            .chain(self.sections.keys().map(String::as_str))
     }
 }
 

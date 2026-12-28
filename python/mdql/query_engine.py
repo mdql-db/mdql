@@ -82,24 +82,10 @@ def _reconstruct_sql(query):
 
 
 def _reconstruct_where(clause):
-    from mdql._native import BoolOp, Comparison
+    """Render a parsed WHERE clause back to SQL.
 
-    if isinstance(clause, BoolOp):
-        left = _reconstruct_where(clause.left)
-        right = _reconstruct_where(clause.right)
-        return f"{left} {clause.op} {right}"
-    elif isinstance(clause, Comparison):
-        if clause.op in ("IS NULL", "IS NOT NULL"):
-            return f"{clause.column} {clause.op}"
-        elif isinstance(clause.value, str):
-            return f"{clause.column} {clause.op} '{clause.value}'"
-        elif isinstance(clause.value, list):
-            vals = ", ".join(
-                f"'{v}'" if isinstance(v, str) else str(v) for v in clause.value
-            )
-            return f"{clause.column} {clause.op} ({vals})"
-        elif clause.value is None:
-            return f"{clause.column} {clause.op} NULL"
-        else:
-            return f"{clause.column} {clause.op} {clause.value}"
-    return str(clause)
+    `mdql_core::query_ast::where_clause_to_sql`, reached through the clause
+    object. This was a second implementation of that renderer, written against
+    the same operators and the same value shapes.
+    """
+    return clause.to_sql()

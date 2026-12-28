@@ -38,13 +38,7 @@ static SLUGIFY_MULTI_DASH: LazyLock<Regex> =
 /// `..` component in the name is never legitimate — and `path.join()` would
 /// happily follow it out of the database.
 fn check_row_filename(name: &str) -> crate::errors::Result<()> {
-    let bad = name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || Path::new(name)
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)));
-    if bad {
+    if !crate::paths::is_plain_component(name) {
         return Err(MdqlError::General(format!(
             "Invalid filename '{}': must be a plain file name inside the table folder",
             name

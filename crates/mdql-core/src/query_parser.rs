@@ -21,8 +21,9 @@ static KEYWORDS: &[&str] = &[
     "OVER", "PARTITION", "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD",
 ];
 
-static AGG_FUNCS: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT"];
-static WINDOW_FUNCS: &[&str] = &["ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD"];
+// The names live beside the enums they parse into, so adding a function does
+// not mean remembering a list over here as well.
+use crate::query_ast::{AGG_FUNC_NAMES as AGG_FUNCS, WINDOW_FUNC_NAMES as WINDOW_FUNCS};
 
 static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(

@@ -1,5 +1,6 @@
 pub mod errors;
 pub mod parser;
+pub mod paths;
 pub mod schema;
 pub mod validator;
 pub mod model;

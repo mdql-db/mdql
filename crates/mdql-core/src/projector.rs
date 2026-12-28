@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::model::{Row, Value};
+use crate::schema::Schema;
 
 /// Name of the column that holds the original column names after a transpose.
 pub const TRANSPOSE_FIELD_COLUMN: &str = "field";
@@ -10,24 +11,50 @@ pub const TRANSPOSE_FIELD_COLUMN: &str = "field";
 /// Label used for the single data column when transposing a one-row result.
 pub const TRANSPOSE_VALUE_COLUMN: &str = "value";
 
-/// Resolve the column list for a result set, deriving it from the rows in key
-/// order when the caller has none (e.g. `inspect`, which has no projection).
-pub fn resolve_columns(rows: &[Row], columns: Option<&[String]>) -> Vec<String> {
-    match columns {
-        Some(c) => c.to_vec(),
-        None => {
-            let mut seen: Vec<String> = Vec::new();
-            let mut set = std::collections::HashSet::new();
-            for r in rows {
-                for k in r.keys() {
-                    if set.insert(k.clone()) {
-                        seen.push(k.clone());
-                    }
-                }
+/// Resolve the column list for a result set, and its order.
+///
+/// `Row` is a `HashMap`, so its key order is whatever the map's seed makes it.
+/// Deriving columns by walking the keys therefore gave a different order on
+/// every run — the bug `SELECT *` had until 0.5.41, which `inspect` kept
+/// because its path had no schema to order by.
+///
+/// With a schema, declared order wins: primary key, frontmatter, sections,
+/// keeping only the ones the rows carry. Whatever is left is sorted, so a
+/// result set with no schema at all still comes out the same way twice.
+///
+/// This is the single answer to the question; `SELECT *` and `inspect` both
+/// ask it here.
+pub fn resolve_columns(
+    rows: &[Row],
+    columns: Option<&[String]>,
+    schema: Option<&Schema>,
+) -> Vec<String> {
+    if let Some(c) = columns {
+        return c.to_vec();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(schema) = schema {
+        for name in schema.declared_columns() {
+            if !seen.contains(name) && rows.iter().any(|r| r.contains_key(name)) {
+                seen.insert(name.to_string());
+                out.push(name.to_string());
             }
-            seen
         }
     }
+
+    let mut rest: Vec<String> = rows
+        .iter()
+        .flat_map(|r| r.keys())
+        .filter(|k| !seen.contains(*k))
+        .cloned()
+        .collect();
+    rest.sort();
+    rest.dedup();
+    out.extend(rest);
+    out
 }
 
 /// Transpose a result set — columns become rows, rows become columns, the way
@@ -83,7 +110,7 @@ pub fn format_results_with(
     if !transpose {
         return format_results(rows, columns, output_format, truncate);
     }
-    let cols = resolve_columns(rows, columns);
+    let cols = resolve_columns(rows, columns, None);
     let (t_rows, t_cols) = transpose_results(rows, &cols);
     format_results(&t_rows, Some(&t_cols), output_format, truncate)
 }
@@ -94,7 +121,7 @@ pub fn format_results(
     output_format: &str,
     truncate: usize,
 ) -> String {
-    let cols = resolve_columns(rows, columns);
+    let cols = resolve_columns(rows, columns, None);
 
     // An empty result still has to be valid output in its own format: `[]` for
     // json and a bare header for csv. Returning the prose "No results." for
@@ -102,7 +129,7 @@ pub fn format_results(
     if rows.is_empty() {
         return match output_format {
             "json" => "[]".to_string(),
-            "csv" => format!("{}\n", cols.join(",")),
+            "csv" => cols.join(","),
             _ => "No results.".to_string(),
         };
     }
@@ -151,24 +178,22 @@ fn value_to_json(val: &Value) -> serde_json::Value {
     }
 }
 
+/// No trailing newline, like every other format here: the caller's `println!`
+/// supplies the last one. Ending the string with one as well put a blank line
+/// after every CSV result.
 fn format_csv(rows: &[Row], columns: &[String]) -> String {
-    let mut out = String::new();
-    // Header
-    out.push_str(&columns.join(","));
-    out.push('\n');
-    // Rows
+    let mut lines: Vec<String> = Vec::with_capacity(rows.len() + 1);
+    lines.push(columns.join(","));
     for r in rows {
-        let vals: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                let val = r.get(c).unwrap_or(&Value::Null);
-                csv_value(val)
-            })
-            .collect();
-        out.push_str(&vals.join(","));
-        out.push('\n');
+        lines.push(
+            columns
+                .iter()
+                .map(|c| csv_value(r.get(c).unwrap_or(&Value::Null)))
+                .collect::<Vec<String>>()
+                .join(","),
+        );
     }
-    out
+    lines.join("\n")
 }
 
 fn csv_value(val: &Value) -> String {
@@ -471,6 +496,6 @@ mod tests {
         ])];
         let cols = vec!["title".to_string(), "score".to_string()];
         let out = format_results_with(&rows, Some(&cols), "csv", 0, true);
-        assert_eq!(out, "field,value\ntitle,alpha\nscore,7\n");
+        assert_eq!(out, "field,value\ntitle,alpha\nscore,7");
     }
 }

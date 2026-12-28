@@ -209,10 +209,19 @@ struct PyComparison {
     #[pyo3(get)]
     op: String,
     value_inner: Option<qp::SqlValue>,
+    clause_inner: qp::WhereClause,
 }
 
 #[pymethods]
 impl PyComparison {
+    /// Render back to SQL, with `mdql_core`'s own writer.
+    ///
+    /// The Python package carried a second renderer for these objects, built
+    /// from the same op tables and the same value shapes.
+    fn to_sql(&self) -> String {
+        qp::where_clause_to_sql(&self.clause_inner)
+    }
+
     #[getter]
     fn value(&self, py: Python<'_>) -> PyObject {
         match &self.value_inner {
@@ -233,10 +242,19 @@ struct PyBoolOp {
     op: String,
     left_inner: qp::WhereClause,
     right_inner: qp::WhereClause,
+    clause_inner: qp::WhereClause,
 }
 
 #[pymethods]
 impl PyBoolOp {
+    /// Render back to SQL, with `mdql_core`'s own writer.
+    ///
+    /// The Python package carried a second renderer for these objects, built
+    /// from the same op tables and the same value shapes.
+    fn to_sql(&self) -> String {
+        qp::where_clause_to_sql(&self.clause_inner)
+    }
+
     #[getter]
     fn left(&self, py: Python<'_>) -> PyObject {
         where_clause_to_py(py, &self.left_inner)
@@ -458,43 +476,22 @@ struct PyDropViewQuery {
     view_name: String,
 }
 
-fn cmp_op_to_str(op: &qp::CmpOp) -> &'static str {
-    match op {
-        qp::CmpOp::Eq => "=",
-        qp::CmpOp::Ne => "!=",
-        qp::CmpOp::Lt => "<",
-        qp::CmpOp::Gt => ">",
-        qp::CmpOp::Le => "<=",
-        qp::CmpOp::Ge => ">=",
-        qp::CmpOp::Like => "LIKE",
-        qp::CmpOp::NotLike => "NOT LIKE",
-        qp::CmpOp::In => "IN",
-        qp::CmpOp::IsNull => "IS NULL",
-        qp::CmpOp::IsNotNull => "IS NOT NULL",
-    }
-}
-
-fn bool_op_to_str(op: &qp::BoolOpKind) -> &'static str {
-    match op {
-        qp::BoolOpKind::And => "AND",
-        qp::BoolOpKind::Or => "OR",
-    }
-}
-
 fn where_clause_to_py(py: Python<'_>, wc: &qp::WhereClause) -> PyObject {
     match wc {
         qp::WhereClause::Comparison(cmp) => {
             Py::new(py, PyComparison {
                 column: cmp.column.clone(),
-                op: cmp_op_to_str(&cmp.op).to_string(),
+                op: cmp.op.sql_name().to_string(),
                 value_inner: cmp.value.clone(),
+                clause_inner: wc.clone(),
             }).unwrap().into_pyobject(py).unwrap().into_any().unbind()
         }
         qp::WhereClause::BoolOp(bop) => {
             Py::new(py, PyBoolOp {
-                op: bool_op_to_str(&bop.op).to_string(),
+                op: bop.op.sql_name().to_string(),
                 left_inner: *bop.left.clone(),
                 right_inner: *bop.right.clone(),
+                clause_inner: wc.clone(),
             }).unwrap().into_pyobject(py).unwrap().into_any().unbind()
         }
     }
@@ -1428,6 +1425,81 @@ fn regenerate_checksums(table_dir: &str) -> PyResult<usize> {
 
 // ── Module ───────────────────────────────────────────────────────────────
 
+/// Format a result set the way the Rust CLI does.
+///
+/// The Python CLI used to carry its own table writer, its own CSV and JSON
+/// branches, its own truncation and its own empty-result rule, with a comment
+/// claiming each matched the Rust formatter. They now cannot disagree: this is
+/// the Rust formatter.
+#[pyfunction]
+#[pyo3(signature = (rows, columns=None, output_format="table", truncate=50, transpose=false))]
+fn format_results(
+    rows: Vec<Bound<'_, PyDict>>,
+    columns: Option<Vec<String>>,
+    output_format: &str,
+    truncate: usize,
+    transpose: bool,
+) -> PyResult<String> {
+    let rust_rows: Vec<mdql_core::model::Row> = rows
+        .iter()
+        .map(dict_to_row)
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(mdql_core::projector::format_results_with(
+        &rust_rows,
+        columns.as_deref(),
+        output_format,
+        truncate,
+        transpose,
+    ))
+}
+
+/// The column list and order for a result set, as
+/// `mdql_core::projector::resolve_columns` gives it.
+#[pyfunction]
+#[pyo3(signature = (rows, columns=None))]
+fn resolve_columns(
+    rows: Vec<Bound<'_, PyDict>>,
+    columns: Option<Vec<String>>,
+) -> PyResult<Vec<String>> {
+    let rust_rows: Vec<mdql_core::model::Row> = rows
+        .iter()
+        .map(dict_to_row)
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(mdql_core::projector::resolve_columns(
+        &rust_rows,
+        columns.as_deref(),
+        None,
+    ))
+}
+
+/// Swap rows and columns, as `mdql_core::projector::transpose_results` does.
+#[pyfunction]
+#[pyo3(signature = (rows, columns=None))]
+fn transpose(
+    py: Python<'_>,
+    rows: Vec<Bound<'_, PyDict>>,
+    columns: Option<Vec<String>>,
+) -> PyResult<(PyObject, PyObject)> {
+    let rust_rows: Vec<mdql_core::model::Row> = rows
+        .iter()
+        .map(dict_to_row)
+        .collect::<PyResult<Vec<_>>>()?;
+    let cols = mdql_core::projector::resolve_columns(&rust_rows, columns.as_deref(), None);
+    let (t_rows, t_cols) = mdql_core::projector::transpose_results(&rust_rows, &cols);
+
+    let py_rows = PyList::new(
+        py,
+        t_rows
+            .iter()
+            .map(|r| row_to_projected_dict(py, r, &t_cols).unwrap()),
+    )?;
+    let py_cols = PyList::new(py, &t_cols)?;
+    Ok((
+        py_rows.into_pyobject(py)?.into_any().unbind(),
+        py_cols.into_pyobject(py)?.into_any().unbind(),
+    ))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Classes
@@ -1461,6 +1533,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execute_query_folder, m)?)?;
     m.add_function(wrap_pyfunction!(stamp_file, m)?)?;
     m.add_function(wrap_pyfunction!(atomic_write, m)?)?;
+    m.add_function(wrap_pyfunction!(format_results, m)?)?;
+    m.add_function(wrap_pyfunction!(transpose, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_columns, m)?)?;
     m.add_function(wrap_pyfunction!(recover_journal, m)?)?;
     m.add_function(wrap_pyfunction!(is_database_dir, m)?)?;
     m.add_function(wrap_pyfunction!(rename_frontmatter_key_in_file, m)?)?;

@@ -8,8 +8,6 @@ Rust binary: ``brew install mdql-db/tap/mdql`` or ``cargo install mdql``.
 from __future__ import annotations
 
 import argparse
-import csv
-import json
 import os
 import sys
 from pathlib import Path
@@ -17,7 +15,7 @@ from pathlib import Path
 from mdql._native import is_database_dir
 from mdql.api import Database, Table, validate
 from mdql.errors import MdqlError
-from mdql.projector import transpose
+from mdql.projector import format_results, transpose
 
 FULL_CLI_ONLY = {
     "create", "inspect", "stamp", "repl", "rename", "rename-table",
@@ -61,32 +59,11 @@ def _is_select(sql: str) -> bool:
 
 
 def _print_rows(rows: list[dict], columns: list[str], fmt: str, truncate: int) -> None:
-    if fmt == "json":
-        print(json.dumps(rows, indent=2, default=str))
-        return
-    if fmt == "csv":
-        w = csv.writer(sys.stdout)
-        w.writerow(columns)
-        for r in rows:
-            w.writerow(["" if r.get(c) is None else r.get(c) for c in columns])
-        return
-
-    # Matches the Rust formatter: an empty table result says so rather than
-    # printing a header with nothing under it.
-    if not rows:
-        print("No results.")
-        return
-
-    def cell(v) -> str:
-        s = "" if v is None else str(v).replace("\n", " ")
-        return s if len(s) <= truncate else s[: truncate - 1] + "…"
-
-    table = [[cell(r.get(c)) for c in columns] for r in rows]
-    widths = [max([len(c)] + [len(row[i]) for row in table]) for i, c in enumerate(columns)]
-    print("  ".join(c.ljust(w) for c, w in zip(columns, widths)))
-    print("  ".join("-" * w for w in widths))
-    for row in table:
-        print("  ".join(v.ljust(w) for v, w in zip(row, widths)))
+    """Print a result set exactly as the Rust CLI prints it — it is the same
+    formatter, reached through the extension module."""
+    # println! on the Rust side, so print() with its newline here: the two CLIs
+    # are byte-identical in every format.
+    print(format_results(rows, columns, fmt, truncate))
 
 
 def _cmd_query(args: argparse.Namespace) -> int:

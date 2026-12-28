@@ -616,7 +616,7 @@ fn cmd_inspect(
     truncate: usize,
     transpose: bool,
 ) -> Result<(), MdqlError> {
-    let (_schema, mut rows, _errors) = load_table(folder)?;
+    let (schema, mut rows, _errors) = load_table(folder)?;
 
     if let Some(f) = file {
         rows.retain(|r| {
@@ -632,9 +632,12 @@ fn cmd_inspect(
         }
     }
 
+    // Pass the schema's column order rather than letting the formatter derive
+    // it from HashMap key order, which differed on every run.
+    let columns = mdql_core::projector::resolve_columns(&rows, None, Some(&schema));
     println!(
         "{}",
-        format_results_with(&rows, None, format, truncate, transpose)
+        format_results_with(&rows, Some(&columns), format, truncate, transpose)
     );
     Ok(())
 }
@@ -1055,9 +1058,20 @@ impl rustyline::completion::Completer for MdqlCompleter {
     }
 }
 
+/// Add a schema's declared columns to the completion list, keeping declaration
+/// order and skipping names another table already contributed.
+fn push_columns(schema: &mdql_core::schema::Schema, column_names: &mut Vec<String>) {
+    for name in schema.declared_columns() {
+        if !column_names.iter().any(|c| c == name) {
+            column_names.push(name.to_string());
+        }
+    }
+}
+
 fn collect_schema_info(db_path: &std::path::Path, is_db: bool) -> (Vec<String>, Vec<String>) {
     let mut table_names = Vec::new();
-    let mut column_names = vec!["path".to_string(), "h1".to_string(), "created".to_string(), "modified".to_string()];
+    let mut column_names: Vec<String> =
+        mdql_core::schema::implicit_columns().map(str::to_string).collect();
 
     if is_db {
         if let Ok(entries) = std::fs::read_dir(db_path) {
@@ -1070,16 +1084,7 @@ fn collect_schema_info(db_path: &std::path::Path, is_db: bool) -> (Vec<String>, 
             for td in dirs {
                 if let Ok(s) = load_schema(&td) {
                     table_names.push(s.table.clone());
-                    for name in s.frontmatter.keys() {
-                        if !column_names.contains(name) {
-                            column_names.push(name.clone());
-                        }
-                    }
-                    for name in s.sections.keys() {
-                        if !column_names.contains(name) {
-                            column_names.push(name.clone());
-                        }
-                    }
+                    push_columns(&s, &mut column_names);
                 }
             }
         }
@@ -1092,16 +1097,7 @@ fn collect_schema_info(db_path: &std::path::Path, is_db: bool) -> (Vec<String>, 
         }
     } else if let Ok(s) = load_schema(db_path) {
         table_names.push(s.table.clone());
-        for name in s.frontmatter.keys() {
-            if !column_names.contains(name) {
-                column_names.push(name.clone());
-            }
-        }
-        for name in s.sections.keys() {
-            if !column_names.contains(name) {
-                column_names.push(name.clone());
-            }
-        }
+        push_columns(&s, &mut column_names);
     }
 
     (table_names, column_names)

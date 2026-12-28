@@ -26,13 +26,7 @@ pub enum QueryResult {
 /// their contents through verbatim, which let
 /// ``INSERT INTO `../other` (…)`` write a row file outside the database.
 fn check_table_name(name: &str) -> crate::errors::Result<()> {
-    let bad = name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || Path::new(name)
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)));
-    if bad {
+    if !crate::paths::is_plain_component(name) {
         return Err(MdqlError::QueryExecution(format!(
             "Invalid table name '{}': must name a table in the database, not a path",
             name
@@ -47,24 +41,37 @@ pub fn execute(path: &Path, sql: &str) -> crate::errors::Result<(QueryResult, Ve
 
     match stmt {
         Statement::Select(ref q) => {
-            let has_ctes = !q.ctes.is_empty();
-            let has_subqueries = query_has_subqueries(q);
-            let needs_db = has_ctes || has_subqueries || q.subquery.is_some() || !q.joins.is_empty() || is_db;
+            // One list of what reaches across tables. Before this, only the
+            // CTE case said so; a subquery against a table folder fell through
+            // to load_database and blamed the table's frontmatter for not
+            // saying `type: database`.
+            let cross_table = if !q.ctes.is_empty() {
+                Some("A CTE (WITH)")
+            } else if !q.joins.is_empty() {
+                Some("A JOIN")
+            } else if q.subquery.is_some() {
+                Some("A subquery in FROM")
+            } else if query_has_subqueries(q) {
+                Some("A subquery")
+            } else {
+                None
+            };
 
-            if has_ctes && !is_db {
-                return Err(MdqlError::QueryExecution(
-                    "CTEs (WITH) require a database directory".into(),
-                ));
+            if let Some(feature) = cross_table {
+                if !is_db {
+                    return Err(MdqlError::QueryExecution(format!(
+                        "{} requires a database directory — {} is a single table, \
+                         which has no other tables to read",
+                        feature,
+                        path.display()
+                    )));
+                }
             }
 
-            if needs_db {
+            if cross_table.is_some() || is_db {
                 let (_config, mut tables, errors) = crate::loader::load_database(path)?;
 
-                let foreign_keys: Vec<crate::database::ForeignKey> = if is_db {
-                    load_database_config(path)?.foreign_keys
-                } else {
-                    Vec::new()
-                };
+                let foreign_keys = load_database_config(path)?.foreign_keys;
 
                 for cte in &q.ctes {
                     let (rows, cols) = execute_select(&cte.query, &tables, &foreign_keys)?;

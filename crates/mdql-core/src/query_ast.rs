@@ -57,34 +57,10 @@ impl Expr {
             Expr::DateDiff { left, right } => format!("DATEDIFF({}, {})", left.display_name(), right.display_name()),
             Expr::CurrentDate => "CURRENT_DATE".to_string(),
             Expr::CurrentTimestamp => "CURRENT_TIMESTAMP".to_string(),
-            Expr::Aggregate { func, arg, .. } => {
-                let func_name = match func {
-                    AggFunc::Count => "COUNT",
-                    AggFunc::Sum => "SUM",
-                    AggFunc::Avg => "AVG",
-                    AggFunc::Min => "MIN",
-                    AggFunc::Max => "MAX",
-                    AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
-                };
-                format!("{}({})", func_name, arg)
-            }
+            Expr::Aggregate { func, arg, .. } => func.output_name(arg),
             Expr::Subquery(_) => "(subquery)".to_string(),
             Expr::Window { func, args, .. } => {
-                let func_name = match func {
-                    WindowFunc::RowNumber => "ROW_NUMBER",
-                    WindowFunc::Rank => "RANK",
-                    WindowFunc::DenseRank => "DENSE_RANK",
-                    WindowFunc::Lag => "LAG",
-                    WindowFunc::Lead => "LEAD",
-                    WindowFunc::Agg(af) => match af {
-                        AggFunc::Count => "COUNT",
-                        AggFunc::Sum => "SUM",
-                        AggFunc::Avg => "AVG",
-                        AggFunc::Min => "MIN",
-                        AggFunc::Max => "MAX",
-                        AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
-                    },
-                };
+                let func_name = func.sql_name();
                 if args.is_empty() {
                     format!("{}()", func_name)
                 } else {
@@ -225,6 +201,53 @@ pub enum WindowFunc {
     Agg(AggFunc),
 }
 
+impl AggFunc {
+    /// The function's SQL name.
+    ///
+    /// Written out at four sites before this existed, three of them next to
+    /// their own `format!("{}({})", name, arg)`. Adding GROUP_CONCAT meant
+    /// finding all four, and a site that drifted would have built an output
+    /// column name no later lookup could find.
+    pub fn sql_name(&self) -> &'static str {
+        match self {
+            AggFunc::Count => "COUNT",
+            AggFunc::Sum => "SUM",
+            AggFunc::Avg => "AVG",
+            AggFunc::Min => "MIN",
+            AggFunc::Max => "MAX",
+            AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
+        }
+    }
+
+    /// The column name an unaliased aggregate produces, e.g. `COUNT(*)`.
+    ///
+    /// Projection writes this name and `evaluate_expr` looks it up, so both
+    /// take it from here.
+    pub fn output_name(&self, arg: &str) -> String {
+        format!("{}({})", self.sql_name(), arg)
+    }
+}
+
+impl WindowFunc {
+    /// The function's SQL name.
+    pub fn sql_name(&self) -> &'static str {
+        match self {
+            WindowFunc::RowNumber => "ROW_NUMBER",
+            WindowFunc::Rank => "RANK",
+            WindowFunc::DenseRank => "DENSE_RANK",
+            WindowFunc::Lag => "LAG",
+            WindowFunc::Lead => "LEAD",
+            WindowFunc::Agg(af) => af.sql_name(),
+        }
+    }
+}
+
+/// Every aggregate's SQL name, for the parser to recognise a call.
+pub const AGG_FUNC_NAMES: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT"];
+
+/// Every window function's SQL name, for the parser to recognise a call.
+pub const WINDOW_FUNC_NAMES: &[&str] = &["ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD"];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowSpec {
     pub partition_by: Vec<String>,
@@ -246,15 +269,7 @@ impl SelectExpr {
                 if let Some(a) = alias {
                     a.clone()
                 } else {
-                    let func_name = match func {
-                        AggFunc::Count => "COUNT",
-                        AggFunc::Sum => "SUM",
-                        AggFunc::Avg => "AVG",
-                        AggFunc::Min => "MIN",
-                        AggFunc::Max => "MAX",
-                        AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
-                    };
-                    format!("{}({})", func_name, arg)
+                    func.output_name(arg)
                 }
             }
             SelectExpr::Expr { expr, alias } => {
@@ -389,31 +404,44 @@ impl Statement {
     }
 }
 
+impl CmpOp {
+    /// The operator's SQL spelling.
+    pub fn sql_name(&self) -> &'static str {
+        match self {
+            CmpOp::Eq => "=",
+            CmpOp::Ne => "!=",
+            CmpOp::Lt => "<",
+            CmpOp::Gt => ">",
+            CmpOp::Le => "<=",
+            CmpOp::Ge => ">=",
+            CmpOp::Like => "LIKE",
+            CmpOp::NotLike => "NOT LIKE",
+            CmpOp::In => "IN",
+            CmpOp::IsNull => "IS NULL",
+            CmpOp::IsNotNull => "IS NOT NULL",
+        }
+    }
+}
+
+impl BoolOpKind {
+    /// The operator's SQL spelling.
+    pub fn sql_name(&self) -> &'static str {
+        match self {
+            BoolOpKind::And => "AND",
+            BoolOpKind::Or => "OR",
+        }
+    }
+}
+
 pub fn where_clause_to_sql(clause: &WhereClause) -> String {
     match clause {
         WhereClause::BoolOp(bop) => {
             let left = where_clause_to_sql(&bop.left);
             let right = where_clause_to_sql(&bop.right);
-            let op = match bop.op {
-                BoolOpKind::And => "AND",
-                BoolOpKind::Or => "OR",
-            };
-            format!("{} {} {}", left, op, right)
+            format!("{} {} {}", left, bop.op.sql_name(), right)
         }
         WhereClause::Comparison(cmp) => {
-            let op_str = match cmp.op {
-                CmpOp::Eq => "=",
-                CmpOp::Ne => "!=",
-                CmpOp::Lt => "<",
-                CmpOp::Gt => ">",
-                CmpOp::Le => "<=",
-                CmpOp::Ge => ">=",
-                CmpOp::Like => "LIKE",
-                CmpOp::NotLike => "NOT LIKE",
-                CmpOp::In => "IN",
-                CmpOp::IsNull => "IS NULL",
-                CmpOp::IsNotNull => "IS NOT NULL",
-            };
+            let op_str = cmp.op.sql_name();
             if matches!(cmp.op, CmpOp::IsNull | CmpOp::IsNotNull) {
                 if let Some(ref expr) = cmp.left_expr {
                     return format!("{} {}", expr.display_name(), op_str);

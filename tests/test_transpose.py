@@ -28,10 +28,20 @@ def test_many_rows_use_ordinal_columns():
 
 
 def test_columns_derived_from_rows_when_omitted():
-    assert resolve_columns([{"b": 1}, {"a": 2, "b": 3}]) == ["b", "a"]
+    # With no schema to order by, the columns are sorted. A row is a HashMap on
+    # the Rust side, so the insertion order a Python dict remembers was never
+    # available here; deriving from key order gave a different answer per run.
+    assert resolve_columns([{"b": 1}, {"a": 2, "b": 3}]) == ["a", "b"]
     rows, columns = transpose([{"b": 1, "a": 2}])
     assert columns == ["field", "value"]
-    assert [r["field"] for r in rows] == ["b", "a"]
+    assert [r["field"] for r in rows] == ["a", "b"]
+
+
+def test_derived_columns_are_the_same_every_time():
+    rows = [{"zeta": 1, "alpha": 2, "mid": 3, "beta": 4, "omega": 5}]
+    first = resolve_columns(rows)
+    assert all(resolve_columns(rows) == first for _ in range(20))
+    assert first == sorted(first)
 
 
 def test_missing_keys_become_none():

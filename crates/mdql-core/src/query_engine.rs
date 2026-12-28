@@ -281,45 +281,6 @@ fn collect_fts_results_inner(
 
 type FtsResults = HashMap<(String, String), std::collections::HashSet<String>>;
 
-/// Column order for `SELECT *`.
-///
-/// A `Row` is a `HashMap`, whose iteration order is seeded per map, so reading
-/// the columns off the rows gave a different order on every run — visible in
-/// `--format csv`, where a consumer reading by position got different columns
-/// each time. Order by the schema instead: the primary key, the frontmatter
-/// and sections as the schema declares them, then whatever else the rows carry
-/// (unknown frontmatter, `h1`, `_modified_externally`) sorted, so the answer
-/// is the same twice running even with no schema to hand.
-fn star_columns(rows: &[Row], schema: Option<&Schema>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    if let Some(schema) = schema {
-        let declared = std::iter::once(schema.primary_key.as_str())
-            .chain(schema.frontmatter.keys().map(String::as_str))
-            .chain(schema.sections.keys().map(String::as_str));
-        for name in declared {
-            if seen.contains(name) {
-                continue;
-            }
-            if rows.iter().any(|r| r.contains_key(name)) {
-                seen.insert(name.to_string());
-                out.push(name.to_string());
-            }
-        }
-    }
-
-    let mut rest: Vec<String> = rows
-        .iter()
-        .flat_map(|r| r.keys())
-        .filter(|k| !seen.contains(*k))
-        .cloned()
-        .collect();
-    rest.sort();
-    rest.dedup();
-    out.extend(rest);
-    out
-}
 
 fn execute_with_fts(
     query: &SelectQuery,
@@ -328,7 +289,7 @@ fn execute_with_fts(
     fts: &FtsResults,
     schema: Option<&Schema>,
 ) -> crate::errors::Result<(Vec<Row>, Vec<String>)> {
-    let all_columns = star_columns(rows, schema);
+    let all_columns = crate::projector::resolve_columns(rows, None, schema);
 
     // Check if query has aggregates
     let has_aggregates = match &query.columns {
@@ -1113,17 +1074,8 @@ pub(crate) fn evaluate_expr(expr: &Expr, row: &Row) -> Value {
             Value::Int((left_date - right_date).num_days())
         }
         Expr::Aggregate { func, arg, .. } => {
-            // Post-aggregation: look up the pre-computed column name
-            let func_name = match func {
-                AggFunc::Count => "COUNT",
-                AggFunc::Sum => "SUM",
-                AggFunc::Avg => "AVG",
-                AggFunc::Min => "MIN",
-                AggFunc::Max => "MAX",
-                AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
-            };
-            let col = format!("{}({})", func_name, arg);
-            row.get(&col).cloned().unwrap_or(Value::Null)
+            // Post-aggregation: look up the column the projection wrote.
+            row.get(&func.output_name(arg)).cloned().unwrap_or(Value::Null)
         }
         Expr::Subquery(_) => Value::Null,
         Expr::Window { .. } => {
@@ -1475,17 +1427,11 @@ fn known_columns(rows: &[Row], schema: Option<&Schema>) -> std::collections::Has
         rows.iter().flat_map(|r| r.keys().cloned()).collect();
 
     if let Some(schema) = schema {
-        known.insert(schema.primary_key.clone());
-        known.extend(schema.frontmatter.keys().cloned());
-        known.extend(schema.sections.keys().cloned());
+        known.extend(schema.declared_columns().map(str::to_string));
     }
 
     if !known.is_empty() {
-        // Always present on a row, or added by the loader.
-        known.insert("path".to_string());
-        known.insert("h1".to_string());
-        known.insert("_modified_externally".to_string());
-        known.extend(crate::stamp::TIMESTAMP_FIELDS.iter().map(|s| s.to_string()));
+        known.extend(crate::schema::implicit_columns().map(str::to_string));
     }
 
     known

@@ -240,7 +240,9 @@ fn an_empty_result_is_valid_in_its_own_format() {
 
     let columns = vec!["title".to_string(), "status".to_string()];
     assert_eq!(format_results(&[], Some(&columns), "json", 0), "[]");
-    assert_eq!(format_results(&[], Some(&columns), "csv", 0), "title,status\n");
+    // No trailing newline in any format: the caller's println! adds the last
+    // one, and adding it here too left a blank line after every CSV result.
+    assert_eq!(format_results(&[], Some(&columns), "csv", 0), "title,status");
     assert_eq!(format_results(&[], Some(&columns), "table", 0), "No results.");
 }
 
@@ -333,4 +335,82 @@ fn a_join_without_on_and_several_candidate_keys_is_rejected() {
     let e = err(db, "SELECT g.title FROM goals g JOIN activities a");
     assert!(e.contains("foreign keys could apply"), "got: {e}");
     assert!(e.contains("activities.goal -> goals.path"), "got: {e}");
+}
+
+// ── One answer to "which columns, in what order" ──────────────────────────
+
+#[test]
+fn derived_columns_follow_the_schema_and_never_vary() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let (schema, rows, _) = mdql_core::loader::load_table(&tmp.path().join("goals")).unwrap();
+
+    // `inspect` has no projection, so the columns come from here. Declared
+    // order first, which a HashMap walk could not give.
+    let first = mdql_core::projector::resolve_columns(&rows, None, Some(&schema));
+    assert_eq!(first.first().map(String::as_str), Some("path"));
+    for _ in 0..20 {
+        assert_eq!(
+            mdql_core::projector::resolve_columns(&rows, None, Some(&schema)),
+            first
+        );
+    }
+
+    // With no schema the order is still fixed, just alphabetical.
+    let bare = mdql_core::projector::resolve_columns(&rows, None, None);
+    let mut sorted = bare.clone();
+    sorted.sort();
+    assert_eq!(bare, sorted);
+    for _ in 0..20 {
+        assert_eq!(mdql_core::projector::resolve_columns(&rows, None, None), bare);
+    }
+}
+
+#[test]
+fn an_aggregate_names_its_output_column_one_way() {
+    use mdql_core::query_parser::AggFunc;
+
+    // Projection writes this name and evaluate_expr looks it up; they took it
+    // from four separate match tables before.
+    assert_eq!(AggFunc::Count.output_name("*"), "COUNT(*)");
+    assert_eq!(AggFunc::Sum.sql_name(), "SUM");
+    assert_eq!(
+        AggFunc::GroupConcat { separator: ", ".into() }.output_name("title"),
+        "GROUP_CONCAT(title)"
+    );
+
+    // Every parseable name maps back to a function that spells it the same.
+    for name in mdql_core::query_parser::AGG_FUNC_NAMES {
+        let sql = format!("SELECT {}(title) FROM goals", name);
+        let stmt = mdql_core::query_parser::parse_query(&sql).unwrap();
+        let mdql_core::query_parser::Statement::Select(q) = stmt else { panic!("not a select") };
+        let mdql_core::query_parser::ColumnList::Named(cols) = &q.columns else { panic!("no columns") };
+        let mdql_core::query_parser::SelectExpr::Aggregate { func, .. } = &cols[0] else {
+            panic!("not an aggregate")
+        };
+        assert_eq!(&func.sql_name(), name);
+    }
+}
+
+#[test]
+fn a_cross_table_query_against_a_table_folder_says_which_feature_needs_the_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path());
+    let table = tmp.path().join("goals");
+
+    for (sql, feature) in [
+        ("SELECT title FROM goals WHERE path IN (SELECT path FROM goals)", "A subquery"),
+        ("SELECT g.title FROM goals g JOIN activities a", "A JOIN"),
+        ("WITH x AS (SELECT * FROM goals) SELECT * FROM x", "A CTE (WITH)"),
+        ("SELECT * FROM (SELECT * FROM goals) t", "A subquery in FROM"),
+    ] {
+        let e = mdql_core::executor::execute(&table, sql).unwrap_err().to_string();
+        assert!(e.contains(feature), "{sql}\n  wanted {feature}, got: {e}");
+        assert!(e.contains("requires a database directory"), "got: {e}");
+        // It used to blame the table's frontmatter for not saying type: database.
+        assert!(!e.contains("type: database"), "got: {e}");
+    }
+
+    // A query that stays inside the one table is unaffected.
+    assert!(mdql_core::executor::execute(&table, "SELECT title FROM goals").is_ok());
 }

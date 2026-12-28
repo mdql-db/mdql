@@ -729,6 +729,9 @@ carries that the schema does not name — unknown frontmatter, `h1`,
 `_modified_externally` — follows, sorted. On a view the order is the one the view's
 own SELECT list gives.
 
+`mdql inspect` has no SELECT list and so uses the same order. Where there is no
+schema to go by at all, the columns are sorted.
+
 The order is the same on every run, which matters for `--format csv`: a consumer
 reading by column position gets the same columns each time.
 
