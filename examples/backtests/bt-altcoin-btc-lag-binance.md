@@ -1,6 +1,6 @@
 ---
 title: "Altcoin BTC Lag Trade — Binance Backtest"
-strategy: altcoin-btc-lag-trade.md
+strategy: defi-protocol-tvl-step-change-governance-token-repricing-lag.md
 exchange: Binance
 period_start: "2020-01-01"
 period_end: "2024-12-31"

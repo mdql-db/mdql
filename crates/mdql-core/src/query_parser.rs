@@ -21,7 +21,7 @@ static KEYWORDS: &[&str] = &[
     "OVER", "PARTITION", "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD",
 ];
 
-static AGG_FUNCS: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX"];
+static AGG_FUNCS: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT"];
 static WINDOW_FUNCS: &[&str] = &["ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD"];
 
 static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -884,12 +884,15 @@ impl Parser {
 
     fn parse_agg_expr(&mut self) -> Result<Expr, MdqlError> {
         let func_name = self.advance().value.to_uppercase();
-        let func = match func_name.as_str() {
+        let mut func = match func_name.as_str() {
             "COUNT" => AggFunc::Count,
             "SUM" => AggFunc::Sum,
             "AVG" => AggFunc::Avg,
             "MIN" => AggFunc::Min,
             "MAX" => AggFunc::Max,
+            "GROUP_CONCAT" => AggFunc::GroupConcat {
+                separator: GROUP_CONCAT_DEFAULT_SEPARATOR.to_string(),
+            },
             _ => unreachable!(),
         };
         self.expect("op", Some("("))?;
@@ -904,6 +907,28 @@ impl Parser {
                 (expr.display_name(), Some(Box::new(expr)))
             }
         };
+        // GROUP_CONCAT takes an optional separator as a second argument.
+        if self.peek().map_or(false, |t| t.token_type == "op" && t.value == ",") {
+            if !matches!(func, AggFunc::GroupConcat { .. }) {
+                return Err(MdqlError::QueryParse(format!(
+                    "{} takes one argument",
+                    func_name
+                )));
+            }
+            self.advance();
+            let sep = self.peek().cloned().ok_or_else(|| {
+                MdqlError::QueryParse("Expected a separator string after ','".into())
+            })?;
+            if sep.token_type != "string" {
+                return Err(MdqlError::QueryParse(format!(
+                    "GROUP_CONCAT separator must be a quoted string, got '{}'",
+                    sep.raw
+                )));
+            }
+            self.advance();
+            func = AggFunc::GroupConcat { separator: sep.value };
+        }
+
         self.expect("op", Some(")"))?;
         Ok(Expr::Aggregate { func, arg, arg_expr })
     }

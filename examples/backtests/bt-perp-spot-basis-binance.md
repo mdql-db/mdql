@@ -1,6 +1,6 @@
 ---
 title: "Perp-Spot Basis Convergence — Binance Backtest"
-strategy: perp-spot-basis-convergence.md
+strategy: ondo-backed-rwa-token-nav-update-lag-perp-basis-arbitrage.md
 exchange: Binance
 period_start: "2021-06-01"
 period_end: "2024-12-31"

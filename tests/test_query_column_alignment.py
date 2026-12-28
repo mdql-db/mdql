@@ -51,16 +51,17 @@ def assert_aligned(rows, cols):
 
 
 class TestSingleTableAlignment:
-    def test_nonexistent_column_is_null_filled_and_aligned(self, tmp_path):
+    def test_nonexistent_column_raises(self, tmp_path):
+        # Used to null-fill the unknown column so header and rows agreed.
+        # I #67 asked for the error instead; the real columns stay aligned.
         db = Database(make_db(tmp_path))
-        rows, cols = db.query(
-            "SELECT title, missing_col, status FROM strategies WHERE status = 'LIVE'"
-        )
-        assert cols == ["title", "missing_col", "status"]
+        with pytest.raises(Exception, match="unknown column 'missing_col' in SELECT"):
+            db.query("SELECT title, missing_col, status FROM strategies WHERE status = 'LIVE'")
+
+        rows, cols = db.query("SELECT title, status FROM strategies WHERE status = 'LIVE'")
+        assert cols == ["title", "status"]
         assert rows
         assert_aligned(rows, cols)
-        for r in rows:
-            assert r["missing_col"] is None
 
     def test_select_star_sparse_rows_aligned(self, tmp_path):
         db = Database(make_db(tmp_path))
@@ -72,17 +73,24 @@ class TestSingleTableAlignment:
 
 
 class TestJoinAlignment:
-    def test_join_with_missing_column_aligned(self, tmp_path):
+    def test_join_with_missing_column_raises(self, tmp_path):
+        db = Database(make_db(tmp_path))
+        with pytest.raises(Exception, match="unknown column 'missing_col' in SELECT"):
+            db.query(
+                "SELECT s.title, missing_col, b.sharpe "
+                "FROM strategies s JOIN backtests b ON b.strategy = s.path"
+            )
+
+    def test_join_qualified_columns_aligned(self, tmp_path):
         db = Database(make_db(tmp_path))
         rows, cols = db.query(
-            "SELECT s.title, missing_col, b.sharpe "
+            "SELECT s.title, b.sharpe "
             "FROM strategies s JOIN backtests b ON b.strategy = s.path"
         )
-        assert cols == ["s.title", "missing_col", "b.sharpe"]
+        assert cols == ["s.title", "b.sharpe"]
         assert len(rows) == 1
         # No leaked unqualified-base aliases ('title', 'sharpe') in the dict.
         assert_aligned(rows, cols)
-        assert rows[0]["missing_col"] is None
         assert rows[0]["s.title"] == "Alpha"
         assert rows[0]["b.sharpe"] == 1.5
 

@@ -1,6 +1,6 @@
 ---
 title: "Funding Rate Fade — Binance Backtest"
-strategy: funding-rate-fade.md
+strategy: hyperliquid-adl-event-cross-asset-funding-rate-spike-harvest.md
 exchange: Binance
 period_start: "2022-01-01"
 period_end: "2024-12-31"

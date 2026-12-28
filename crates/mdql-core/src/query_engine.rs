@@ -379,6 +379,12 @@ fn execute_with_fts(
         rows.to_vec()
     };
 
+    let group_keys = resolve_group_aliases(
+        query.group_by.as_deref().unwrap_or(&[]),
+        &query.columns,
+    );
+    check_query_columns(query, rows, schema, &group_keys)?;
+
     // Aggregate if needed
     let mut result = if has_aggregates || query.group_by.is_some() {
         let exprs = match &query.columns {
@@ -387,8 +393,7 @@ fn execute_with_fts(
                 "SELECT * with GROUP BY is not supported".into(),
             )),
         };
-        let group_keys = query.group_by.as_deref().unwrap_or(&[]);
-        aggregate_rows(&filtered, &exprs, group_keys)?
+        aggregate_rows(&filtered, &exprs, &group_keys)?
     } else {
         filtered
     };
@@ -538,7 +543,7 @@ fn distinct_key(row: &Row, column_spec: &ColumnList, header: &[String]) -> Strin
 fn aggregate_rows(
     rows: &[Row],
     exprs: &[SelectExpr],
-    group_keys: &[String],
+    group_keys: &[GroupKey],
 ) -> crate::errors::Result<Vec<Row>> {
     // Group rows by group_keys
     let mut groups: Vec<(Vec<Value>, Vec<&Row>)> = Vec::new();
@@ -550,18 +555,16 @@ fn aggregate_rows(
         groups.push((vec![], all_refs));
     } else {
         for row in rows {
-            let key: Vec<String> = group_keys
-                .iter()
-                .map(|k| {
-                    resolve_column(row, k)
-                        .map(|v| v.to_display_string())
-                        .unwrap_or_default()
-                })
-                .collect();
             let key_vals: Vec<Value> = group_keys
                 .iter()
-                .map(|k| resolve_column(row, k).unwrap_or(Value::Null))
+                .map(|k| match k.expr {
+                    Some(ref e) => evaluate_expr(e, row),
+                    None => resolve_column(row, &k.name).unwrap_or(Value::Null),
+                })
                 .collect();
+            // Debug, not display: Null and the empty string are different
+            // groups, as are Int(1) and Bool(true).
+            let key: Vec<String> = key_vals.iter().map(|v| format!("{:?}", v)).collect();
             if let Some(&idx) = key_index.get(&key) {
                 groups[idx].1.push(row);
             } else {
@@ -579,7 +582,7 @@ fn aggregate_rows(
 
         // Fill in group key values
         for (i, k) in group_keys.iter().enumerate() {
-            out.insert(k.clone(), key_vals[i].clone());
+            out.insert(k.name.clone(), key_vals[i].clone());
         }
 
         // Compute each expression
@@ -635,6 +638,21 @@ fn resolve_agg_value<'a>(arg: &str, arg_expr: Option<&Expr>, row: &'a Row) -> Va
 
 fn compute_aggregate(func: &AggFunc, arg: &str, arg_expr: Option<&Expr>, rows: &[&Row]) -> Value {
     match func {
+        AggFunc::GroupConcat { separator } => {
+            // One row per group with its members listed. Nulls are skipped, as
+            // in every other aggregate; a list column contributes its items.
+            let parts: Vec<String> = rows
+                .iter()
+                .map(|r| resolve_agg_value(arg, arg_expr, r))
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_display_string())
+                .collect();
+            if parts.is_empty() {
+                Value::Null
+            } else {
+                Value::String(parts.join(separator))
+            }
+        }
         AggFunc::Count => {
             if arg == "*" && arg_expr.is_none() {
                 Value::Int(rows.len() as i64)
@@ -1100,6 +1118,7 @@ pub(crate) fn evaluate_expr(expr: &Expr, row: &Row) -> Value {
                 AggFunc::Avg => "AVG",
                 AggFunc::Min => "MIN",
                 AggFunc::Max => "MAX",
+                AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
             };
             let col = format!("{}({})", func_name, arg);
             row.get(&col).cloned().unwrap_or(Value::Null)
@@ -1440,6 +1459,263 @@ fn try_index_filter(
 
 /// If an ORDER BY column matches a SELECT alias, replace its expr with the
 /// aliased expression so sorting uses the computed value.
+
+// -- Unknown-column rejection (I #67) -------------------------------------
+
+/// Every column name a query over these rows may legitimately mention.
+///
+/// Built from the rows rather than the schema alone, because a table whose
+/// schema allows unknown frontmatter carries columns the schema never names;
+/// and from the schema as well as the rows, because an optional field no file
+/// has set is still a real column to filter on.
+fn known_columns(rows: &[Row], schema: Option<&Schema>) -> std::collections::HashSet<String> {
+    let mut known: std::collections::HashSet<String> =
+        rows.iter().flat_map(|r| r.keys().cloned()).collect();
+
+    if let Some(schema) = schema {
+        known.insert(schema.primary_key.clone());
+        known.extend(schema.frontmatter.keys().cloned());
+        known.extend(schema.sections.keys().cloned());
+    }
+
+    if !known.is_empty() {
+        // Always present on a row, or added by the loader.
+        known.insert("path".to_string());
+        known.insert("h1".to_string());
+        known.insert("_modified_externally".to_string());
+        known.extend(crate::stamp::TIMESTAMP_FIELDS.iter().map(|s| s.to_string()));
+    }
+
+    known
+}
+
+/// Is `name` a column these rows could hold?
+///
+/// Accepts a dotted path whose prefix is known, which covers both a field
+/// inside a dict column and a table-qualified name a join has not flattened.
+fn column_exists(name: &str, known: &std::collections::HashSet<String>) -> bool {
+    if name == "*" || known.contains(name) {
+        return true;
+    }
+    name.match_indices('.').any(|(i, _)| known.contains(&name[..i]))
+}
+
+fn unknown_column(name: &str, clause: &str) -> MdqlError {
+    MdqlError::QueryExecution(format!("unknown column '{}' in {}", name, clause))
+}
+
+fn check_expr_columns(
+    expr: &Expr,
+    known: &std::collections::HashSet<String>,
+    clause: &str,
+) -> crate::errors::Result<()> {
+    match expr {
+        Expr::Column(name) => {
+            if !column_exists(name, known) {
+                return Err(unknown_column(name, clause));
+            }
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::DateAdd { date: left, days: right }
+        | Expr::DateDiff { left, right } => {
+            check_expr_columns(left, known, clause)?;
+            check_expr_columns(right, known, clause)?;
+        }
+        Expr::UnaryMinus(inner) => check_expr_columns(inner, known, clause)?,
+        Expr::Case { whens, else_expr } => {
+            for (cond, result) in whens {
+                check_where_columns(cond, known, clause)?;
+                check_expr_columns(result, known, clause)?;
+            }
+            if let Some(e) = else_expr {
+                check_expr_columns(e, known, clause)?;
+            }
+        }
+        Expr::Aggregate { arg, arg_expr, .. } => match arg_expr {
+            Some(e) => check_expr_columns(e, known, clause)?,
+            None => {
+                if !column_exists(arg, known) {
+                    return Err(unknown_column(arg, clause));
+                }
+            }
+        },
+        Expr::Window { args, over, .. } => {
+            for a in args {
+                check_expr_columns(a, known, clause)?;
+            }
+            for name in &over.partition_by {
+                if !column_exists(name, known) {
+                    return Err(unknown_column(name, clause));
+                }
+            }
+            for spec in &over.order_by {
+                if !column_exists(&spec.column, known) {
+                    return Err(unknown_column(&spec.column, clause));
+                }
+            }
+        }
+        // A subquery is resolved to a literal before it reaches here, and is
+        // checked against its own table when it runs.
+        Expr::Literal(_) | Expr::CurrentDate | Expr::CurrentTimestamp | Expr::Subquery(_) => {}
+    }
+    Ok(())
+}
+
+fn check_where_columns(
+    clause_tree: &WhereClause,
+    known: &std::collections::HashSet<String>,
+    clause: &str,
+) -> crate::errors::Result<()> {
+    match clause_tree {
+        WhereClause::BoolOp(bop) => {
+            check_where_columns(&bop.left, known, clause)?;
+            check_where_columns(&bop.right, known, clause)
+        }
+        WhereClause::Comparison(cmp) => {
+            if cmp.left_expr.is_none() && !cmp.column.is_empty() && !column_exists(&cmp.column, known) {
+                return Err(unknown_column(&cmp.column, clause));
+            }
+            if let Some(e) = &cmp.left_expr {
+                check_expr_columns(e, known, clause)?;
+            }
+            if let Some(e) = &cmp.right_expr {
+                check_expr_columns(e, known, clause)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Reject a column name no row could carry, in any clause that names one.
+///
+/// Referencing a column that does not exist used to be accepted everywhere and
+/// answer a different question instead of erroring: a WHERE predicate matched
+/// nothing, a SELECT column came back null, and a GROUP BY term put every row
+/// in one group -- each indistinguishable from a legitimate result (I #67).
+///
+/// GROUP BY, HAVING and ORDER BY may also name a SELECT output, so aliases and
+/// aggregate output names count as known there.
+fn check_query_columns(
+    query: &SelectQuery,
+    rows: &[Row],
+    schema: Option<&Schema>,
+    group_keys: &[GroupKey],
+) -> crate::errors::Result<()> {
+    let known = known_columns(rows, schema);
+    if known.is_empty() {
+        // Nothing to check against: an empty result with no schema to hand.
+        return Ok(());
+    }
+
+    if let ColumnList::Named(exprs) = &query.columns {
+        for se in exprs {
+            match se {
+                SelectExpr::Column(name) => {
+                    if !column_exists(name, &known) {
+                        return Err(unknown_column(name, "SELECT"));
+                    }
+                }
+                SelectExpr::Aggregate { arg, arg_expr, .. } => match arg_expr {
+                    Some(e) => check_expr_columns(e, &known, "SELECT")?,
+                    None => {
+                        if !column_exists(arg, &known) {
+                            return Err(unknown_column(arg, "SELECT"));
+                        }
+                    }
+                },
+                SelectExpr::Expr { expr, .. } => check_expr_columns(expr, &known, "SELECT")?,
+            }
+        }
+    }
+
+    if let Some(wc) = &query.where_clause {
+        check_where_columns(wc, &known, "WHERE")?;
+    }
+
+    // From here a SELECT output name is a column too.
+    let mut known = known;
+    if let ColumnList::Named(exprs) = &query.columns {
+        known.extend(exprs.iter().map(|se| se.output_name()));
+    }
+
+    for key in group_keys {
+        match &key.expr {
+            Some(e) => check_expr_columns(e, &known, "GROUP BY")?,
+            None => {
+                if !column_exists(&key.name, &known) {
+                    return Err(unknown_column(&key.name, "GROUP BY"));
+                }
+            }
+        }
+    }
+
+    if let Some(having) = &query.having {
+        check_where_columns(having, &known, "HAVING")?;
+    }
+
+    if let Some(order_by) = &query.order_by {
+        for spec in order_by {
+            match &spec.expr {
+                Some(e) => check_expr_columns(e, &known, "ORDER BY")?,
+                None => {
+                    if !column_exists(&spec.column, &known) {
+                        return Err(unknown_column(&spec.column, "ORDER BY"));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// One GROUP BY term, with the expression to group on when the term named a
+/// SELECT alias rather than a column.
+#[derive(Debug, Clone)]
+pub(crate) struct GroupKey {
+    pub name: String,
+    pub expr: Option<Expr>,
+}
+
+/// Resolve GROUP BY terms against the SELECT list, as ORDER BY already was.
+///
+/// `SELECT status AS st, COUNT(*) FROM goals GROUP BY st` used to group on a
+/// column named `st`, which no row has: every row keyed on the empty string,
+/// so the query returned one group holding every row, labelled with the first
+/// row's value. A plausible-looking wrong answer, not an error.
+fn resolve_group_aliases(keys: &[String], columns: &ColumnList) -> Vec<GroupKey> {
+    let named = match columns {
+        ColumnList::Named(exprs) => exprs,
+        _ => {
+            return keys
+                .iter()
+                .map(|k| GroupKey { name: k.clone(), expr: None })
+                .collect()
+        }
+    };
+
+    let alias_map: HashMap<&str, &Expr> = named
+        .iter()
+        .filter_map(|se| match se {
+            SelectExpr::Expr { expr, alias: Some(a) } if !expr.contains_window() => {
+                Some((a.as_str(), expr))
+            }
+            _ => None,
+        })
+        .collect();
+
+    keys
+        .iter()
+        .map(|k| match alias_map.get(k.as_str()) {
+            // A plain column alias resolves to the column itself, so grouping
+            // and the key value both read straight from the row.
+            Some(Expr::Column(name)) => GroupKey { name: name.clone(), expr: None },
+            Some(expr) => GroupKey { name: k.clone(), expr: Some((*expr).clone()) },
+            None => GroupKey { name: k.clone(), expr: None },
+        })
+        .collect()
+}
+
 fn resolve_order_aliases(specs: &[OrderSpec], columns: &ColumnList) -> Vec<OrderSpec> {
     let named = match columns {
         ColumnList::Named(exprs) => exprs,
@@ -1576,24 +1852,17 @@ mod tests {
     }
 
     #[test]
-    fn test_select_nonexistent_column_null_filled() {
-        // SELECT naming a column absent from the table must keep header and
-        // rows aligned: the unknown column appears in every row as Null.
+    fn test_select_nonexistent_column_errors() {
+        // Used to null-fill the unknown column so the header and the rows at
+        // least agreed. I #67 asked for the error instead: a column that does
+        // not exist is a different answer from a column that is empty.
         let q = parse_query("SELECT title, missing_col, count FROM test").unwrap();
         let q = match q {
             Statement::Select(s) => s,
             _ => panic!("expected SELECT"),
         };
-        let (rows, cols) = execute_inner(&q, &make_rows(), None).unwrap();
-        assert_eq!(cols, vec!["title", "missing_col", "count"]);
-        assert_eq!(rows.len(), 3);
-        for row in &rows {
-            assert_eq!(row.len(), cols.len(), "row keys must match header length");
-            for c in &cols {
-                assert!(row.contains_key(c), "row missing header column {c}");
-            }
-            assert_eq!(row.get("missing_col"), Some(&Value::Null));
-        }
+        let err = execute_inner(&q, &make_rows(), None).unwrap_err().to_string();
+        assert!(err.contains("unknown column 'missing_col' in SELECT"), "got: {err}");
     }
 
     fn make_dict_rows() -> Vec<Row> {

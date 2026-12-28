@@ -71,6 +71,12 @@ def _print_rows(rows: list[dict], columns: list[str], fmt: str, truncate: int) -
             w.writerow(["" if r.get(c) is None else r.get(c) for c in columns])
         return
 
+    # Matches the Rust formatter: an empty table result says so rather than
+    # printing a header with nothing under it.
+    if not rows:
+        print("No results.")
+        return
+
     def cell(v) -> str:
         s = "" if v is None else str(v).replace("\n", " ")
         return s if len(s) <= truncate else s[: truncate - 1] + "…"

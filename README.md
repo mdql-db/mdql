@@ -641,6 +641,57 @@ mdql query examples/strategies/ \
 
 Supported WHERE operators: `=`, `!=`, `<`, `>`, `<=`, `>=`, `LIKE`, `IN`, `IS NULL`, `IS NOT NULL`, `AND`, `OR`
 
+### Aggregates and GROUP BY
+
+`COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `GROUP_CONCAT`.
+
+`GROUP_CONCAT` collapses a group to one row listing its members — the usual
+thing to want from a database of linked markdown files. The separator defaults
+to `, ` and takes a quoted second argument:
+
+```bash
+# One row per strategy, with the backtests that reference it
+mdql query examples/ \
+  "SELECT s.title, COUNT(*) AS n, GROUP_CONCAT(b.exchange) AS venues \
+   FROM strategies s JOIN backtests b ON b.strategy = s.path GROUP BY s.title"
+```
+
+```bash
+mdql query examples/ \
+  "SELECT status, GROUP_CONCAT(title, ' | ') AS members FROM strategies GROUP BY status"
+```
+
+Nulls are skipped, as in every other aggregate; a group whose values are all
+null gives null.
+
+`GROUP BY` resolves SELECT aliases, as `ORDER BY` does, so
+`SELECT status AS st, COUNT(*) FROM goals GROUP BY st` groups on `status`. An
+alias on an expression works too: `SELECT minutes / 20 AS bucket … GROUP BY bucket`.
+
+Grouping distinguishes null from the empty string, and `1` from `true`.
+
+### Unknown columns are an error
+
+Naming a column that does not exist is rejected, in `SELECT`, `WHERE`,
+`GROUP BY`, `HAVING`, `ORDER BY` and inside a window's `PARTITION BY`:
+
+```
+$ mdql query examples/ "SELECT title FROM strategies WHERE nmae = 'x'"
+Error: Query execution error: unknown column 'nmae' in WHERE
+```
+
+This is the point: a typo used to answer a different question rather than
+error. A `WHERE` on a misspelled column matched nothing and looked exactly like
+a legitimate empty result; a `GROUP BY` on one put every row in a single group
+and looked like a legitimate aggregate.
+
+A column counts as real if the schema declares it — including an optional field
+no file has set — or if any row carries it, which keeps tables that allow
+unknown frontmatter working. `path`, `h1`, the timestamp fields and
+`_modified_externally` are always available. After `SELECT`, an alias or
+aggregate output name counts too, so `GROUP BY`, `HAVING` and `ORDER BY` can
+name one.
+
 ### Column order
 
 `SELECT *` returns columns in schema order: the primary key, then the frontmatter
@@ -651,6 +702,10 @@ own SELECT list gives.
 
 The order is the same on every run, which matters for `--format csv`: a consumer
 reading by column position gets the same columns each time.
+
+An empty result is still valid output in its own format — `[]` for json, a bare
+header for csv, `No results.` for the table — so a pipe into `jq` does not break
+on a query that matched nothing.
 
 
 ### Transpose

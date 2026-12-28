@@ -94,11 +94,18 @@ pub fn format_results(
     output_format: &str,
     truncate: usize,
 ) -> String {
-    if rows.is_empty() {
-        return "No results.".to_string();
-    }
-
     let cols = resolve_columns(rows, columns);
+
+    // An empty result still has to be valid output in its own format: `[]` for
+    // json and a bare header for csv. Returning the prose "No results." for
+    // every format broke any pipe into jq with a parse error naming nothing.
+    if rows.is_empty() {
+        return match output_format {
+            "json" => "[]".to_string(),
+            "csv" => format!("{}\n", cols.join(",")),
+            _ => "No results.".to_string(),
+        };
+    }
 
     match output_format {
         "json" => format_json(rows, &cols),

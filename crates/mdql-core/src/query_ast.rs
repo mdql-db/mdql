@@ -64,6 +64,7 @@ impl Expr {
                     AggFunc::Avg => "AVG",
                     AggFunc::Min => "MIN",
                     AggFunc::Max => "MAX",
+                    AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
                 };
                 format!("{}({})", func_name, arg)
             }
@@ -81,6 +82,7 @@ impl Expr {
                         AggFunc::Avg => "AVG",
                         AggFunc::Min => "MIN",
                         AggFunc::Max => "MAX",
+                        AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
                     },
                 };
                 if args.is_empty() {
@@ -203,7 +205,13 @@ pub enum AggFunc {
     Avg,
     Min,
     Max,
+    /// Join a group's values into one string. The separator comes from an
+    /// optional second argument: `GROUP_CONCAT(title, ' | ')`.
+    GroupConcat { separator: String },
 }
+
+/// Separator `GROUP_CONCAT` uses when the query does not give one.
+pub const GROUP_CONCAT_DEFAULT_SEPARATOR: &str = ", ";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowFunc {
@@ -242,6 +250,7 @@ impl SelectExpr {
                         AggFunc::Avg => "AVG",
                         AggFunc::Min => "MIN",
                         AggFunc::Max => "MAX",
+                        AggFunc::GroupConcat { .. } => "GROUP_CONCAT",
                     };
                     format!("{}({})", func_name, arg)
                 }
