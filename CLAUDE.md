@@ -35,6 +35,15 @@ Every change follows this sequence — do not skip steps or stop partway:
 - `python/Cargo.toml` lines ~3 and ~13: package version and mdql-core dependency version
 - `pyproject.toml` line ~7: `version = "x.y.z"`
 
+On a **minor or major** bump, also the intra-workspace pins, which a patch bump
+never touches because `^0.5.0` already covers every `0.5.x`:
+
+- `crates/mdql/Cargo.toml` lines ~19-20: `mdql-core` and `mdql-web`
+- `crates/mdql-web/Cargo.toml` line ~19: `mdql-core`
+
+Miss these and `cargo build` fails with `failed to select a version for the
+requirement mdql-core = "^0.5.0"`.
+
 ## Branches
 
 - `development` — default branch on GitHub, primary work branch
